@@ -24,6 +24,7 @@ from urllib.request import urlopen
 import anyio
 import numpy as np
 import psutil
+import soundfile
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse, Response, StreamingResponse
@@ -52,6 +53,20 @@ from breeze_infer.runtime import (
     resolve_device,
     set_all_seeds,
     update_generation_config_for_breeze,
+)
+from breeze_infer.speech_contract import (
+    ALIASES,
+    AUDIO_FORMATS,
+    MODEL_ALIASES,
+    MODEL_ID,
+    PARAMETERS,
+    decode_voice_ref,
+    normalize_speech_fields,
+    read_speech_request,
+    sse_delta,
+    sse_done,
+    sse_event,
+    timing,
 )
 from breeze_infer.templates import get_template, prepare_inputs
 from breeze_infer.text_chunks import estimate_speech_frames, split_text_to_fit
@@ -88,6 +103,7 @@ class ApiSettings:
     fast_backbone_decode: bool = False
     fast_depth_decoder: bool = False
     fast_codec: bool = False
+    voice_aliases: tuple[tuple[str, str], ...] = ()
     continuation_ttl_seconds: float = 30.0
     continuation_mismatch_policy: str = "reject"
     continuation_segment_gap_ms: float = 120.0
@@ -165,13 +181,30 @@ def _wav(pcm: bytes, sample_rate: int) -> bytes:
     )
 
 
-def _response_format(value: object, *, streaming: bool) -> str:
-    audio_format = str(value or "wav").lower()
-    if audio_format not in {"wav", "pcm", "mp3", "opus", "aac"}:
-        raise HTTPException(422, "Breeze supports response_format=wav, pcm, mp3, opus, or aac")
-    if streaming and audio_format not in {"wav", "pcm"}:
+def _speech_delivery(form: dict) -> tuple[str, bool, str, bool]:
+    stream_format = (form.get("stream_format") or "audio").lower()
+    if stream_format not in PARAMETERS["stream_format"]["enum"]:
+        raise HTTPException(422, "stream_format must be audio or sse")
+    stream = _parse_stream(form.get("stream", False)) or stream_format == "sse"
+    audio_format = (form.get("response_format") or ("pcm" if stream_format == "sse" else "wav")).lower()
+    if audio_format not in AUDIO_FORMATS:
+        raise HTTPException(422, f"Unsupported response_format: {audio_format}")
+    if stream_format == "sse" and audio_format != "pcm":
+        raise HTTPException(422, "SSE requires response_format=pcm")
+    if stream and audio_format not in {"wav", "pcm"}:
         raise HTTPException(422, "Streaming supports response_format=wav or pcm")
-    return audio_format
+    try:
+        include_timing = _parse_stream(form.get("include_timing", False))
+    except HTTPException as exc:
+        raise HTTPException(422, "include_timing must be a boolean") from exc
+    return stream_format, stream, audio_format, include_timing
+
+
+def _response_timing_headers(started: float, first_audio_at: float | None) -> dict[str, str]:
+    return {"Server-Timing": ", ".join(
+        f"{key.removesuffix('_ms')};dur={value}"
+        for key, value in timing(started, first_audio_at).items() if value is not None
+    )}
 
 
 def _encode_audio_response(
@@ -181,6 +214,9 @@ def _encode_audio_response(
         return _wav(pcm, sample_rate), "audio/wav", sample_rate
     if audio_format == "pcm":
         return pcm, "audio/pcm", sample_rate
+    if audio_format == "b64_json":
+        output = {"audio": base64.b64encode(_wav(pcm, sample_rate)).decode(), "format": "wav"}
+        return json.dumps(output).encode(), "application/json", sample_rate
 
     codec, container, media_type = {
         "mp3": ("libmp3lame", "mp3", "audio/mpeg"),
@@ -299,6 +335,20 @@ def _profile_request(
     if voice not in {"default", "voice-design"}:
         raise HTTPException(404, f"Voice '{voice}' not found")
     return {"speaker": "S0"}, "tts_instruction" if instruction else "tts_plain"
+
+
+def _mapped_voice(voice: str) -> str:
+    voice = voice.strip()
+    target = dict(getattr(app.state.cfg, "voice_aliases", ())).get(voice)
+    if target is None or voice.startswith("clone:"):
+        return voice
+    if voice in {"default", "voice-design"}:
+        raise HTTPException(422, f"Voice alias '{voice}' collides with a native voice")
+    try:
+        app.state.profiles.resolve(voice)
+    except (ProfileNotFoundError, ValueError):
+        return target
+    raise HTTPException(422, f"Voice alias '{voice}' collides with a saved profile")
 
 
 def _normalise_instruction_for_cfg(
@@ -628,7 +678,7 @@ async def cors_middleware(request: Request, call_next):
         response.headers["Access-Control-Expose-Headers"] = (
             "X-Sample-Rate, X-Audio-Sample-Rate, X-Request-Id, X-Sample-Format, "
             "X-Continuation-Id, X-Continuation-Chunk-Index, "
-            "X-Continuation-Restarted, X-Continuation-Gap-Ms"
+            "X-Continuation-Restarted, X-Continuation-Gap-Ms, X-Breeze-Unknown-Fields, Server-Timing"
         )
         response.headers["Vary"] = "Origin"
     return response
@@ -798,11 +848,22 @@ def metrics() -> dict:
 
 @app.get("/v1/audio/models")
 @app.get("/v1/models")
-def models() -> dict:
-    return {
-        "object": "list",
-        "data": [{"id": "breeze-tts-2", "object": "model", "owned_by": "breezeblue"}],
-    }
+def models(include_params: bool = False) -> dict:
+    model = {"id": MODEL_ID, "object": "model", "owned_by": "breezeblue"}
+    if include_params is True:
+        cfg = app.state.cfg
+        model.update(
+            parameters={
+                name: {**spec, "aliases": ALIASES.get(name, ())}
+                for name, spec in PARAMETERS.items()
+            },
+            model_aliases=list(MODEL_ALIASES),
+            voice_aliases=dict(getattr(cfg, "voice_aliases", ())),
+            capabilities={"voice_design": True, "cloning": True, "continuation": True},
+            limits={"context_tokens": MAX_SEQ_LEN, "generation_frames": MAX_NEW_TOKENS,
+                    "reference_audio_bytes": cfg.max_ref_audio_bytes},
+        )
+    return {"object": "list", "data": [model]}
 
 
 def _voice_item(profile: dict) -> dict:
@@ -1082,16 +1143,15 @@ def _record_failed_request(
 @app.post("/v1/audio/speech")
 @app.post("/v1/audio/speech/clone")
 async def speech(request: Request):
-    # Keep the production speech path intact unless the client explicitly opts
-    # into retained causal state. Request body access is cached by Starlette,
-    # so continuation_speech can parse the same JSON/form payload afterwards.
-    content_type = request.headers.get("content-type", "")
-    if "application/json" in content_type:
-        continuation_form = await request.json()
-    else:
-        continuation_form = await request.form()
-    if str(continuation_form.get("continuation_id") or "").strip():
-        return await continuation_speech(request)
+    values = await read_speech_request(request, app.state.cfg.max_ref_audio_bytes)
+    if isinstance(values.get("continuation_id"), str) and values["continuation_id"].strip():
+        return await _continuation_speech(request, values)
+    form, response_headers = normalize_speech_fields(values)
+    stream_format, stream, response_format, include_timing = _speech_delivery(form)
+    upload = form.get("ref_audio")
+    inline_ref = form.get("voice_ref")
+    if inline_ref is not None and hasattr(upload, "read"):
+        raise HTTPException(422, "Supply only one reference audio source")
 
     app.state.metrics["requests_total"] += 1
     if not _request_lock.acquire(blocking=False):
@@ -1132,43 +1192,28 @@ async def speech(request: Request):
             _cleanup_idle_continuation()
         except ContinuationBusyError as exc:
             raise HTTPException(409, "A continuation request is pending or running.") from exc
-        content_type = request.headers.get("content-type", "")
-        if "application/json" in content_type:
-            form = await request.json()
-            upload = None
-        else:
-            parsed = await request.form()
-            form = dict(parsed)
-            upload = parsed.get("ref_audio")
         text = _validate_speakable_text(
-            str(form.get("input") or form.get("text") or "").strip()
+            (form.get("input") or "").strip()
         )
-        instruction = str(
-            form.get("instructions")
-            if form.get("instructions") is not None
-            else form.get("instruction") or ""
-        ).strip()
-        ref_text = (
-            form.get("reference_text")
-            if form.get("reference_text") is not None
-            else form.get("ref_text")
-        )
+        instruction = (form.get("instructions") or "").strip()
+        ref_text = form.get("reference_text")
         ref_text = str(ref_text).strip() if ref_text is not None else None
-        cfg_value = form.get("guidance_scale", form.get("cfg_scale"))
+        cfg_value = form.get("guidance_scale")
         voice = str(form.get("voice") or "voice-design")
         instruction, scale = _normalise_instruction_for_cfg(instruction, cfg_value)
         app.state.metrics[
             "cfg_no_cfg_requests" if scale == 1.0 else "cfg_guided_requests"
         ] += 1
-        ref_request, template_name = _profile_request(
-            app.state.profiles, voice, ref_text=ref_text, instruction=instruction
-        )
-        if ref_text and not hasattr(upload, "read") and not ref_request.get("profile_id"):
-            raise HTTPException(422, "ref_audio is required with ref_text")
-        if hasattr(upload, "read"):
-            data = await _upload_bytes(upload, app.state.cfg.max_ref_audio_bytes)
+        one_off_reference = hasattr(upload, "read") or inline_ref is not None
+        if one_off_reference:
             if not ref_text:
-                raise HTTPException(422, "ref_text is required with ref_audio")
+                raise HTTPException(422, "ref_text is required with reference audio")
+            data = (
+                decode_voice_ref(inline_ref, app.state.cfg.max_ref_audio_bytes)
+                if inline_ref is not None
+                else await _upload_bytes(upload, app.state.cfg.max_ref_audio_bytes)
+            )
+            ref_request = {}
             with tempfile.NamedTemporaryFile(
                 prefix="breeze-ref-", suffix=".wav", delete=False
             ) as handle:
@@ -1176,13 +1221,24 @@ async def speech(request: Request):
                 temp_path = Path(handle.name)
             ref_request.update(ref_audio_path=str(temp_path), ref_text=ref_text)
             template_name = "ref_edit_tata" if instruction else "ref_clone_tata"
+        else:
+            ref_request, template_name = _profile_request(
+                app.state.profiles, _mapped_voice(voice), ref_text=ref_text, instruction=instruction
+            )
+            if ref_text and not ref_request.get("profile_id"):
+                raise HTTPException(422, "ref_audio is required with ref_text")
         # Encode any uncached profile or one-off upload exactly once.  Adaptive
         # fit probes and split segments must all reuse identical reference
         # codes rather than repeatedly invoking the codec encoder.
         if ref_request.get("ref_audio_path"):
-            reference_codes = encode_prompt_audio(
-                app.state.audio_tokenizer, Path(ref_request["ref_audio_path"])
-            )
+            try:
+                reference_codes = encode_prompt_audio(
+                    app.state.audio_tokenizer, Path(ref_request["ref_audio_path"])
+                )
+            except soundfile.LibsndfileError as exc:
+                if not one_off_reference:
+                    raise
+                raise HTTPException(422, "Unable to read the reference audio") from exc
             ref_request["ref_audio_codes"] = reference_codes
             ref_request.pop("ref_audio_path", None)
             if ref_request.get("profile_id"):
@@ -1249,14 +1305,7 @@ async def speech(request: Request):
         # Every prompt is constructed before sending a streaming response, so
         # invalid combinations cannot become truncated responses after headers.
         request_id = f"api-{uuid.uuid4().hex}"
-        stream_format = str(form.get("stream_format") or "audio").lower()
-        if stream_format not in {"audio", "sse"}:
-            raise HTTPException(422, "stream_format must be audio or sse")
-        stream = _parse_stream(form.get("stream", False)) or stream_format == "sse"
         sample_rate = app.state.runtime.sample_rate
-        response_format = _response_format(
-            form.get("response_format"), streaming=stream
-        )
         if stream:
             app.state.metrics["streaming_total"] += 1
             app.state.metrics[
@@ -1267,7 +1316,6 @@ async def speech(request: Request):
                 nonlocal pending_cleanup
                 chunk_count = 0
                 pcm_bytes = 0
-                pending: bytes | None = None
                 first_audio_at: float | None = None
                 internal_timings: dict[str, float] = {}
                 cancel_event = threading.Event()
@@ -1377,30 +1425,7 @@ async def speech(request: Request):
                                 pcm_bytes += len(item)
                                 _collect_chunk_timings(internal_timings, chunk)
                                 chunk_count += 1
-                                if stream_format == "sse":
-                                    if pending is not None:
-                                        payload = {
-                                            "type": "audio.chunk",
-                                            "data": base64.b64encode(
-                                                _wav(pending, sample_rate)
-                                                if response_format == "wav"
-                                                else pending
-                                            ).decode(),
-                                            "format": response_format,
-                                            "sample_rate": sample_rate,
-                                            "chunk_index": chunk_count - 2,
-                                            "final": False,
-                                        }
-                                        yield (f"data: {json.dumps(payload)}\n\n").encode()
-                                    pending = item
-                                else:
-                                    # A RIFF/WAV header carries a final data
-                                    # length that is unknown while streaming. A
-                                    # header for only the first chunk makes strict
-                                    # players truncate the rest of the response.
-                                    # Raw PCM is the compatible streaming format;
-                                    # the sample-rate headers describe it.
-                                    yield item
+                                yield sse_delta(item) if stream_format == "sse" else item
                         finally:
                             # Close on send errors as well as disconnects;
                             # a paused async response otherwise leaves the
@@ -1418,24 +1443,7 @@ async def speech(request: Request):
                     if chunk_count == 0:
                         raise RuntimeError("Breeze produced an empty audio response")
                     if stream_format == "sse":
-                        if pending is not None:
-                            payload = {
-                                "type": "audio.chunk",
-                                "data": base64.b64encode(
-                                    _wav(pending, sample_rate)
-                                    if response_format == "wav"
-                                    else pending
-                                ).decode(),
-                                "format": response_format,
-                                "sample_rate": sample_rate,
-                                "chunk_index": chunk_count - 1,
-                                "final": True,
-                            }
-                            yield (f"data: {json.dumps(payload)}\n\n").encode()
-                        yield (
-                            f"data: {json.dumps({'type': 'done', 'chunks': chunk_count, 'request_id': request_id})}\n\n"
-                        ).encode()
-                        yield b"data: [DONE]\n\n"
+                        yield sse_done(started, first_audio_at, include_timing)
                     _record_successful_request(
                         request_id=request_id,
                         started=started,
@@ -1460,7 +1468,7 @@ async def speech(request: Request):
                     )
                     logger.exception("Breeze streaming synthesis failed")
                     if stream_format == "sse":
-                        yield f"data: {json.dumps({'type': 'error', 'error': str(exc), 'message': str(exc)})}\n\n".encode()
+                        yield sse_event({"type": "error", "message": str(exc)})
                     else:
                         raise
                 finally:
@@ -1478,6 +1486,7 @@ async def speech(request: Request):
                 finish_stream_background,
                 media_type=media,
                 headers={
+                    **response_headers,
                     "Cache-Control": "no-cache",
                     "X-Sample-Rate": str(sample_rate),
                     "X-Audio-Sample-Rate": str(sample_rate),
@@ -1534,6 +1543,8 @@ async def speech(request: Request):
             output,
             media_type=media_type,
             headers={
+                **response_headers,
+                **_response_timing_headers(started, first_audio_at),
                 "X-Sample-Rate": str(output_rate),
                 "X-Audio-Sample-Rate": str(output_rate),
                 "X-Request-Id": request_id,
@@ -1568,7 +1579,17 @@ async def speech(request: Request):
 
 @app.post("/v1/audio/speech/continuation")
 async def continuation_speech(request: Request):
+    values = await read_speech_request(request, app.state.cfg.max_ref_audio_bytes)
+    return await _continuation_speech(request, values)
+
+
+async def _continuation_speech(request: Request, values: dict):
     """Generate one complete text chunk on a retained Breeze causal history."""
+    form, response_headers = normalize_speech_fields(values)
+    stream_format, stream, response_format, include_timing = _speech_delivery(form)
+    upload = form.get("ref_audio")
+    if (hasattr(upload, "filename") and upload.filename) or form.get("voice_ref") is not None:
+        raise HTTPException(422, "Continuation supports voice design and saved clone profiles only")
     continuation_metrics = app.state.metrics["continuation"]
     if not _request_lock.acquire(blocking=False):
         continuation_metrics["busy_rejections"] += 1
@@ -1632,42 +1653,20 @@ async def continuation_speech(request: Request):
             logger.exception("Breeze model load failed while serving continuation")
             raise HTTPException(500, f"Model load failed: {exc}") from exc
 
-        content_type = request.headers.get("content-type", "")
-        if "application/json" in content_type:
-            form = await request.json()
-            upload = None
-        else:
-            parsed = await request.form()
-            form = dict(parsed)
-            upload = parsed.get("ref_audio")
-        if hasattr(upload, "filename") and upload.filename:
-            raise HTTPException(
-                422,
-                "Continuation supports voice design and saved clone profiles only",
-            )
-
         continuation_id = str(form.get("continuation_id") or "").strip()
         if not continuation_id:
             raise HTTPException(422, "continuation_id is required")
         if len(continuation_id) > 128:
             raise HTTPException(422, "continuation_id must be at most 128 characters")
         text = _validate_speakable_text(
-            str(form.get("input") or form.get("text") or "").strip()
+            (form.get("input") or "").strip()
         )
-        instruction = str(
-            form.get("instructions")
-            if form.get("instructions") is not None
-            else form.get("instruction") or ""
-        ).strip()
-        ref_text = (
-            form.get("reference_text")
-            if form.get("reference_text") is not None
-            else form.get("ref_text")
-        )
+        instruction = (form.get("instructions") or "").strip()
+        ref_text = form.get("reference_text")
         ref_text = str(ref_text).strip() if ref_text is not None else None
         voice = str(form.get("voice") or "voice-design")
         instruction, scale = _normalise_instruction_for_cfg(
-            instruction, form.get("guidance_scale", form.get("cfg_scale"))
+            instruction, form.get("guidance_scale")
         )
         seed = _parse_seed(form.get("seed", 42))
         ref_request, template_name = _profile_request(
@@ -1687,13 +1686,6 @@ async def continuation_speech(request: Request):
             if ref_request.get("profile_id"):
                 app.state.profiles.save_codes(ref_request["profile_id"], codes)
 
-        stream_format = str(form.get("stream_format") or "audio").lower()
-        if stream_format not in {"audio", "sse"}:
-            raise HTTPException(422, "stream_format must be audio or sse")
-        stream = _parse_stream(form.get("stream", False)) or stream_format == "sse"
-        response_format = _response_format(
-            form.get("response_format"), streaming=stream
-        )
         # Continuation owns the codec runtime. Use its rate for framing and
         # inserted PCM so the boundary bytes match the retained decoder output.
         sample_rate = app.state.continuations.runtime.sample_rate
@@ -1847,7 +1839,7 @@ async def continuation_speech(request: Request):
                     failure_status = "failed"
                     finish_request()
                     if stream_format == "sse":
-                        yield b'data: {"type":"error","error":"inference busy"}\n\n'
+                        yield sse_event({"type": "error", "message": "inference busy"})
                     return
                 if not app.state.continuations.begin_stream(managed):
                     failure_status = "cancelled"
@@ -1857,7 +1849,6 @@ async def continuation_speech(request: Request):
                 chunk_count = 0
                 generated_chunk_count = 0
                 first_audio_at: float | None = None
-                pending: bytes | None = None
                 gap_prefix = segment_gap_pcm
                 cancel_event = threading.Event()
                 disconnected = False
@@ -1937,24 +1928,7 @@ async def continuation_speech(request: Request):
                         if first_audio_at is None:
                             first_audio_at = time.perf_counter()
                         pcm_bytes += len(item)
-                        if stream_format == "sse":
-                            if pending is not None:
-                                payload = {
-                                    "type": "audio.chunk",
-                                    "data": base64.b64encode(
-                                        _wav(pending, sample_rate)
-                                        if response_format == "wav"
-                                        else pending
-                                    ).decode(),
-                                    "format": response_format,
-                                    "sample_rate": sample_rate,
-                                    "chunk_index": chunk_count - 1,
-                                    "final": False,
-                                }
-                                yield f"data: {json.dumps(payload)}\n\n".encode()
-                            pending = item
-                        else:
-                            yield item
+                        yield sse_delta(item) if stream_format == "sse" else item
                         chunk_count += 1
                         generated_chunk_count += 1
                         if disconnected:
@@ -1966,22 +1940,7 @@ async def continuation_speech(request: Request):
                     if generated_chunk_count == 0:
                         raise RuntimeError("Breeze produced an empty audio response")
                     if stream_format == "sse":
-                        if pending is not None:
-                            payload = {
-                                "type": "audio.chunk",
-                                "data": base64.b64encode(
-                                    _wav(pending, sample_rate)
-                                    if response_format == "wav"
-                                    else pending
-                                ).decode(),
-                                "format": response_format,
-                                "sample_rate": sample_rate,
-                                "chunk_index": chunk_count - 1,
-                                "final": True,
-                            }
-                            yield f"data: {json.dumps(payload)}\n\n".encode()
-                        yield f"data: {json.dumps({'type': 'done', 'chunks': chunk_count, 'request_id': request_id})}\n\n".encode()
-                        yield b"data: [DONE]\n\n"
+                        yield sse_done(started, first_audio_at, include_timing)
                     if disconnected:
                         failure_status = "cancelled"
                         return
@@ -1996,7 +1955,7 @@ async def continuation_speech(request: Request):
                     else:
                         logger.exception("Breeze continuation streaming failed")
                     if stream_format == "sse" and not disconnected:
-                        yield f"data: {json.dumps({'type': 'error', 'error': str(exc), 'message': str(exc)})}\n\n".encode()
+                        yield sse_event({"type": "error", "message": str(exc)})
                     elif not disconnected:
                         raise
                 finally:
@@ -2022,6 +1981,7 @@ async def continuation_speech(request: Request):
                 finish_stream_background,
                 media_type=media,
                 headers={
+                    **response_headers,
                     "Cache-Control": "no-cache",
                     "X-Sample-Rate": str(sample_rate),
                     "X-Audio-Sample-Rate": str(sample_rate),
@@ -2059,6 +2019,8 @@ async def continuation_speech(request: Request):
             output,
             media_type=media_type,
             headers={
+                **response_headers,
+                **_response_timing_headers(started, first_audio_at),
                 "X-Sample-Rate": str(output_rate),
                 "X-Audio-Sample-Rate": str(output_rate),
                 "X-Request-Id": request_id,
@@ -2089,6 +2051,10 @@ def main() -> None:
         default="bf16_compat",
         help="ConvRot scale-value policy for hybrid weights.",
     )
+    parser.add_argument(
+        "--voice-aliases", default=os.environ.get("BREEZE_VOICE_ALIASES", "{}"),
+        help='JSON object mapping OpenAI voice IDs to saved Breeze profile IDs',
+    )
     parser.add_argument("--voice-dir", type=Path, default=ApiSettings.voice_dir)
     parser.add_argument("--max-ref-audio-mb", type=int, default=25)
     parser.add_argument("--cors-origins", default=",".join(ApiSettings.cors_origins))
@@ -2115,12 +2081,26 @@ def main() -> None:
             default=None if flag == "fast-all" else False,
         )
     args = parser.parse_args()
+    try:
+        aliases = json.loads(args.voice_aliases)
+        if not isinstance(aliases, dict) or not all(
+            key.strip() and isinstance(value, str) and value.strip()
+            and key not in {"default", "voice-design"} and not key.startswith("clone:")
+            for key, value in aliases.items()
+        ):
+            raise ValueError
+    except ValueError:
+        parser.error("--voice-aliases must map non-native names to saved Breeze profiles")
     global _settings
     _settings = ApiSettings(
         model=args.model,
         weights=args.weights,
         hybrid_scale_mode=args.hybrid_scale_mode,
         voice_dir=args.voice_dir,
+        voice_aliases=tuple(
+            (key, value if value.startswith("clone:") else f"clone:{value}")
+            for key, value in aliases.items()
+        ),
         max_ref_audio_bytes=args.max_ref_audio_mb * 1024 * 1024,
         cors_origins=tuple(
             x.strip() for x in args.cors_origins.split(",") if x.strip()

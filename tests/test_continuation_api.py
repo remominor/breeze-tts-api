@@ -608,8 +608,8 @@ def test_sse_followup_prefixes_silence_to_first_audio_event() -> None:
     body = asyncio.run(consume())
     asyncio.run(response.background())
     first_event = json.loads(body.splitlines()[0].removeprefix(b"data: "))
-    assert first_event["type"] == "audio.chunk"
+    assert first_event["type"] == "speech.audio.delta"
     expected_audio = api_module._pcm16(np.array([0.25, -0.25], dtype=np.float32))
-    assert base64.b64decode(first_event["data"]) == bytes(
+    assert base64.b64decode(first_event["audio"]) == bytes(
         24_000 * 10 // 1000 * 2
     ) + expected_audio

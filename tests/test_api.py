@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import gc
 import inspect
 import json
@@ -16,6 +17,7 @@ import numpy as np
 import pytest
 import torch
 from fastapi import HTTPException
+from fastapi.testclient import TestClient
 from starlette.requests import ClientDisconnect
 
 from breeze_infer.api import (
@@ -1131,3 +1133,104 @@ def test_raw_stream_runtime_failure_is_not_reported_as_success(monkeypatch) -> N
     assert app.state.metrics["requests_success"] == 0
     assert app.state.metrics["requests_error"] == 1
     assert not api_module._request_lock.locked()
+
+
+def test_openai_sse_sends_pcm_before_requesting_next_chunk(monkeypatch) -> None:
+    _configure_fake_speech_state(monkeypatch)
+    first_event_sent = threading.Event()
+
+    def chunks(*_args, **_kwargs):
+        yield SimpleNamespace(audio=np.array([0.25, -0.25], dtype=np.float32))
+        assert first_event_sent.is_set()
+        yield SimpleNamespace(audio=np.array([0.25, -0.25], dtype=np.float32))
+
+    monkeypatch.setattr(app.state.runtime, "iter_audio_chunks", chunks)
+
+    async def consume():
+        response = await speech(_JsonRequest({
+            "model": "gpt-4o-mini-tts", "input": "Hello", "stream_format": "sse",
+            "include_timing": True,
+        }))
+        try:
+            first = await anext(response.body_iterator)
+            first_event_sent.set()
+            return first + b"".join([part async for part in response.body_iterator])
+        finally:
+            await response.body_iterator.aclose()
+            await response.background()
+
+    lines = [line.removeprefix(b"data: ") for line in asyncio.run(consume()).splitlines() if line]
+    first, second, done = map(json.loads, lines[:-1])
+    assert first == second == {
+        "type": "speech.audio.delta",
+        "audio": base64.b64encode(_pcm16(np.array([0.25, -0.25], dtype=np.float32))).decode(),
+    }
+    assert done["type"] == "speech.audio.done"
+    assert set(done["usage"]) == {"input_tokens", "output_tokens", "total_tokens"}
+    assert 0 <= done["timing"]["first_audio_ms"] <= done["timing"]["total_ms"]
+    assert lines[-1] == b"[DONE]"
+
+
+def test_http_speech_contract_and_discovery(monkeypatch) -> None:
+    _configure_fake_speech_state(monkeypatch)
+    client = TestClient(app)
+    request = {"input": "Hello", "model": "gpt-4o-mini-tts"}
+    response = client.post("/v1/audio/speech", json={**request, "typo": True, "stream_format": "sse"})
+    assert response.status_code == 200
+    assert json.loads(response.headers["X-Breeze-Unknown-Fields"]) == ["typo"]
+    assert response.headers["X-Sample-Format"] == "s16le"
+    assert "speech.audio.done" in response.text
+    assert '"timing"' not in response.text
+    for path in ("/v1/audio/speech", "/v1/audio/speech/clone"):
+        assert client.post(path, json={**request, "stream_format": "sse", "response_format": "pcm"}).is_success
+        assert client.post(path, json={**request, "stream_format": "sse", "response_format": "wav"}).status_code == 422
+    assert client.post("/v1/audio/speech", json={**request, "text": "Different"}).status_code == 422
+
+    plain = client.get("/v1/models").json()["data"][0]
+    assert "parameters" not in plain
+    detailed = client.get("/v1/models?include_params=true").json()["data"][0]
+    assert detailed["model_aliases"] == ["gpt-4o-mini-tts"]
+    assert detailed["parameters"]["response_format"]["sse_default"] == "pcm"
+    assert detailed["parameters"]["instructions"]["aliases"] == ["instruction", "instruct"]
+
+
+def test_inline_reference_standalone_and_base64_output(monkeypatch) -> None:
+    import breeze_infer.api as api_module
+
+    _configure_fake_speech_state(monkeypatch)
+    monkeypatch.setattr(api_module, "encode_prompt_audio", lambda _tokenizer, path: path.read_bytes())
+    client = TestClient(app)
+    voice_ref = {"type": "base64", "data": base64.b64encode(b"reference").decode()}
+    payload = {"input": "Hello", "reference_text": "Reference", "voice_ref": voice_ref,
+               "response_format": "b64_json"}
+    response = client.post("/v1/audio/speech", json=payload)
+    assert response.status_code == 200
+    assert response.json()["format"] == "wav"
+    assert base64.b64decode(response.json()["audio"]).startswith(b"RIFF")
+    assert "total;dur=" in response.headers["Server-Timing"]
+    assert client.post("/v1/audio/speech", json={**payload, "continuation_id": "test"}).status_code == 422
+    too_large = {"type": "base64", "data": base64.b64encode(b"x" * 1025).decode()}
+    assert client.post("/v1/audio/speech", json={**payload, "voice_ref": too_large}).status_code == 413
+    assert client.post("/v1/audio/speech", json={**payload, "voice_ref": {"type": "base64", "data": "!"}}).status_code == 422
+
+
+def test_configured_voice_mapping_and_profile_collision(monkeypatch, tmp_path) -> None:
+    _configure_fake_speech_state(monkeypatch)
+    store = ProfileStore(tmp_path)
+    store.save("sky", b"reference", "Original transcript")
+    store.save_codes("sky", torch.zeros((2, 8), dtype=torch.int16))
+    app.state.profiles = store
+    app.state.cfg.voice_aliases = (("alloy", "clone:sky"),)
+    client = TestClient(app)
+    assert client.post("/v1/audio/speech", json={"input": "Hello", "voice": "alloy"}).is_success
+    store.save("alloy", b"reference", "Native transcript")
+    assert client.post("/v1/audio/speech", json={"input": "Hello", "voice": "alloy"}).status_code == 422
+    assert client.post("/v1/audio/speech", json={"input": "Hello", "voice": "clone:sky"}).is_success
+
+
+def test_sse_error_does_not_report_completion(monkeypatch) -> None:
+    _configure_fake_speech_state(monkeypatch, runtime_error=True)
+    response = TestClient(app).post("/v1/audio/speech", json={"input": "Hello", "stream_format": "sse"})
+    assert json.loads(response.text.removeprefix("data: "))["type"] == "error"
+    assert "speech.audio.done" not in response.text
+    assert "[DONE]" not in response.text

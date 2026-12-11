@@ -209,18 +209,59 @@ curl -X POST http://127.0.0.1:7860/v1/audio/speech \
   --output directed-clone.wav
 ```
 
-Use `stream=true` for a streaming response. Raw streaming output is PCM; use
-the `X-Sample-Rate: 24000` and `X-Sample-Format: s16le` headers. Set
-`stream_format=sse` for server-sent audio chunk events.
+Use `stream=true` for raw PCM streaming. The `X-Sample-Rate` and
+`X-Sample-Format` headers describe the output.
 
-For a complete, non-streaming response, `response_format` accepts `wav`
-(default), `pcm`, `mp3`, `opus`, and `aac`. MP3 is returned as `audio/mpeg`,
-Opus in an Ogg container as `audio/ogg`, and ADTS AAC as `audio/aac`.
-The compressed formats require `ffmpeg` with MP3, Opus, and AAC encoders;
-the Docker image includes it. Opus output is 48 kHz, while the other formats
-use the model's sample rate. The `X-Sample-Rate` and `X-Audio-Sample-Rate`
-headers describe the returned audio. MP3, Opus, and AAC are available on
-non-streaming continuation responses as well; streaming remains WAV or PCM.
+#### Speech SSE migration in v2.0.0
+
+Request `stream_format: "sse"` on the existing speech, clone, and continuation
+routes. SSE defaults to raw signed 16-bit little-endian PCM. You can also send
+`response_format: "pcm"`. An explicit non-PCM format returns HTTP 422 for SSE.
+
+```text
+data: {"type":"speech.audio.delta","audio":"<base64 PCM>"}
+
+data: {"type":"speech.audio.done","usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0}}
+
+data: [DONE]
+```
+
+Replace readers of `audio.chunk.data` and the `final` flag with a reader for
+`speech.audio.delta.audio` and a separate `speech.audio.done` event. Decode
+the deltas in order, using the response headers for the sample rate and sample
+format. Build a WAV container after the stream if needed. A stream that sends
+an error or closes before `speech.audio.done` is incomplete. Breeze does not
+report OpenAI-equivalent token usage and returns zero in those fields.
+
+Add `include_timing: true` to include Breeze timing in the successful SSE
+completion event. The `first_audio_ms` and `total_ms` values measure time on
+the server. Completed audio responses expose timing in `Server-Timing`.
+
+#### Request options and Base64 audio
+
+Use `GET /v1/models?include_params=true` to discover accepted request fields,
+aliases, formats, and limits. Breeze accepts `breeze-tts-2` and the model alias
+`gpt-4o-mini-tts`. Map OpenAI voice IDs to installed Breeze voice profiles with
+`--voice-aliases '{"alloy":"clone:sky"}'` or the `BREEZE_VOICE_ALIASES`
+environment variable. Alias names cannot replace native voices or saved
+profile names. Existing request aliases remain available, and `instruct` is
+an alias for `instructions`. Conflicting values for a field and its alias
+return HTTP 422. Unknown fields are ignored during the transition and listed
+as a JSON array in the `X-Breeze-Unknown-Fields` response header.
+
+For a complete response, `response_format` accepts `wav` (default), `pcm`,
+`mp3`, `opus`, `aac`, and `b64_json`. The JSON result has an `audio` field
+containing a Base64 WAV and a `format` field set to `wav`. For standalone
+cloning with a JSON request, pass
+`"voice_ref": {"type": "base64", "data": "<base64 audio>"}` and
+`"reference_text": "<reference transcript>"`.
+Inline audio uses the configured reference upload limit. Continuation accepts
+voice design and saved voice profiles.
+
+MP3 is returned as `audio/mpeg`, Opus in an Ogg container as `audio/ogg`, and
+ADTS AAC as `audio/aac`. The compressed formats require `ffmpeg` with the
+corresponding encoders, which the Docker image includes. Opus output is
+48 kHz, while the other formats use the model's sample rate.
 
 ### Experimental stateful continuation
 

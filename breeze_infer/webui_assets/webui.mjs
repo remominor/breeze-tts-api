@@ -17,7 +17,10 @@ export function buildSpeechPayload({ model, voice, text, instructions, guidanceS
     if (!Number.isSafeInteger(value)) throw new Error('Seed must be an integer.');
     payload.seed = value;
   }
-  if (payload.stream && streamFormat && streamFormat !== 'default') payload.stream_format = streamFormat;
+  if (payload.stream && streamFormat && streamFormat !== 'default') {
+    payload.stream_format = streamFormat;
+    if (streamFormat === 'sse') payload.response_format = 'pcm';
+  }
   return payload;
 }
 
@@ -84,6 +87,7 @@ function decodeBase64(value) {
 export async function readSpeechStream(response, onPcm) {
   const contentType = (response.headers.get('content-type') || '').split(';')[0].toLowerCase();
   const reader = response.body.getReader();
+  const sampleRate = Number(response.headers.get('x-sample-rate') || response.headers.get('x-audio-sample-rate')) || 24000;
   if (contentType === 'text/event-stream') {
     const decoder = new TextDecoder();
     let pending = '', sawDone = false, chunks = 0;
@@ -91,7 +95,13 @@ export async function readSpeechStream(response, onPcm) {
       const event = parseSseBlock(block);
       if (!event) return;
       if (event.type === 'error') throw new Error(event.message || event.error || 'Speech stream failed.');
-      if (event.type === 'done' || event.type === 'done_marker') { sawDone = true; return; }
+      if (event.type === 'speech.audio.done' || event.type === 'done') { sawDone = true; return; }
+      if (event.type === 'speech.audio.delta') {
+        const pcm = decodeBase64(event.audio);
+        if (!pcm.length || pcm.length % 2) throw new Error('Speech stream contained invalid PCM.');
+        onPcm(pcm, sampleRate); chunks++;
+        return;
+      }
       if (event.type !== 'audio.chunk') return;
       const encoded = decodeBase64(event.data);
       const audio = event.format === 'wav' ? wavToPcm(encoded) : { pcm: encoded, sampleRate: Number(event.sample_rate) || 24000 };
@@ -113,7 +123,6 @@ export async function readSpeechStream(response, onPcm) {
     return;
   }
 
-  const sampleRate = Number(response.headers.get('x-sample-rate') || response.headers.get('x-audio-sample-rate')) || 24000;
   if (contentType === 'audio/pcm' || contentType === 'application/octet-stream') {
     let odd = null, chunks = 0;
     while (true) {
