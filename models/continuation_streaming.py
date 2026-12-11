@@ -22,6 +22,7 @@ from models.fast_streaming import (
     FastBreezeStreamingRuntime,
     FastCfgSelection,
     FastStreamingChunk,
+    SamplingOverrides,
     is_backbone_eos_token,
     select_fast_cfg,
     should_decode_codec_frame,
@@ -517,13 +518,10 @@ class ContinuationStreamingRuntime:
         initial_eos_taper_active: bool = False,
         eos_observer: Callable[[int, torch.Tensor, float], None] | None = None,
         frame_observer: Callable[[torch.Tensor], None] | None = None,
+        sampling: SamplingOverrides | None = None,
+        max_frames: int | None = None,
     ) -> Iterator[FastStreamingChunk]:
-        backbone_params = self.runtime._sampling_params(
-            self.runtime.model.generation_config
-        )
-        depth_params = self.runtime._sampling_params(
-            self.runtime.model.depth_decoder.generation_config
-        )
+        backbone_params, depth_params, penalty = self.runtime.request_sampling(sampling)
         # Retain all acoustic tokens for diagnostics/session state, but apply
         # repetition penalty only within this target-text segment. Carrying
         # the heuristic across sentences progressively penalizes most of the
@@ -534,7 +532,7 @@ class ContinuationStreamingRuntime:
             token_history=session.token_history[
                 repetition_history_start : session.generated_frames
             ],
-            repetition_penalty=self.runtime.config.repetition_penalty,
+            repetition_penalty=penalty,
             suppress_tokens=self.runtime._reserved_codec_token_ids,
             **backbone_params,
         ).view(1)
@@ -593,6 +591,9 @@ class ContinuationStreamingRuntime:
             history_index = session.generated_frames + local_step
             session.token_history[history_index] = token[0]
             generated_steps += 1
+            if max_frames is not None and decoded_frames + len(frames) >= max_frames:
+                terminated = True
+                break
             next_scale = self._continuation_cfg_scale(
                 session.cfg.guidance_scale,
                 low_scale=cfg_ramp_low_scale,
@@ -624,7 +625,7 @@ class ContinuationStreamingRuntime:
                 token_history=session.token_history[
                     repetition_history_start : history_index + 1
                 ],
-                repetition_penalty=self.runtime.config.repetition_penalty,
+                repetition_penalty=penalty,
                 suppress_tokens=self.runtime._reserved_codec_token_ids,
                 **backbone_params,
             ).view(1)
@@ -699,6 +700,8 @@ class ContinuationStreamingRuntime:
         context_safety_frames: int = 64,
         cancel_event: threading.Event | None = None,
         frame_observer: Callable[[torch.Tensor], None] | None = None,
+        sampling: SamplingOverrides | None = None,
+        max_frames: int | None = None,
     ) -> Iterator[FastStreamingChunk]:
         self._check_open(session)
         self._open_codec(session)
@@ -720,6 +723,8 @@ class ContinuationStreamingRuntime:
             logits,
             cancel_event=cancel_event,
             frame_observer=frame_observer,
+            sampling=sampling,
+            max_frames=max_frames,
             base_timing={
                 "cache_length_before": 0,
                 "new_text_tokens": session.cache_length,
@@ -745,6 +750,8 @@ class ContinuationStreamingRuntime:
         cancel_event: threading.Event | None = None,
         prepared_text_inputs: dict[str, torch.Tensor | None] | None = None,
         frame_observer: Callable[[torch.Tensor], None] | None = None,
+        sampling: SamplingOverrides | None = None,
+        max_frames: int | None = None,
     ) -> Iterator[FastStreamingChunk]:
         self._check_open(session)
         if session.rng_state is None:
@@ -808,6 +815,8 @@ class ContinuationStreamingRuntime:
             logits,
             cancel_event=cancel_event,
             frame_observer=frame_observer,
+            sampling=sampling,
+            max_frames=max_frames,
             base_timing={
                 "cache_length_before": cache_before,
                 "cfg_ramp_low_scale": cfg_ramp_low_scale is not None,

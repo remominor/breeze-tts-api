@@ -16,15 +16,36 @@ ALIASES = {
     "instructions": ("instruction", "instruct"),
     "reference_text": ("ref_text",),
     "guidance_scale": ("cfg_scale",),
+    "max_tokens": ("max_frames",),
+}
+MAX_GENERATION_FRAMES = 1500
+SAMPLING_PARAMETERS = {
+    "temperature": {"type": "number", "exclusive_minimum": 0, "maximum": 10, "default": 0.9},
+    "top_k": {"type": "integer", "minimum": 0, "maximum": 1024, "default": 50},
+    "top_p": {"type": "number", "exclusive_minimum": 0, "maximum": 1, "default": 1.0},
+    "depth_temperature": {"type": "number", "exclusive_minimum": 0, "maximum": 10, "default": 0.9},
+    "depth_top_k": {"type": "integer", "minimum": 1, "maximum": 1024, "default": 50},
+    "depth_top_p": {"type": "number", "exclusive_minimum": 0, "maximum": 1, "default": 1.0},
+    "repetition_penalty": {"type": "number", "exclusive_minimum": 0, "maximum": 10, "default": 1.1},
+}
+GENERATION_PARAMETERS = {
+    **SAMPLING_PARAMETERS,
+    "max_tokens": {"type": "integer", "minimum": 1, "maximum": MAX_GENERATION_FRAMES,
+                   "unit": "acoustic_frames"},
+    "stream_frames_per_event": {"type": "integer", "minimum": 1, "maximum": 128,
+                                "streaming_only": True},
+    "stream_chunk_policy": {"type": "string", "enum": ["fixed", "grow"],
+                            "default": "grow", "streaming_only": True},
 }
 PARAMETERS = {
+    **GENERATION_PARAMETERS,
     "model": {"type": "string", "default": MODEL_ID},
     "input": {"type": "string", "required": True},
     "instructions": {"type": "string"},
     "reference_text": {"type": "string"},
     "guidance_scale": {"type": "number", "default": 1.0},
     "voice": {"type": "string", "default": "voice-design"},
-    "seed": {"type": "integer", "default": 42},
+    "seed": {"type": "integer", "default": 42, "minimum": 0, "maximum": 2**32 - 1},
     "stream": {"type": "boolean", "default": False},
     "stream_format": {"type": "string", "enum": ["audio", "sse"], "default": "audio"},
     "response_format": {"type": "string", "enum": list(AUDIO_FORMATS), "default": "wav",
@@ -38,18 +59,20 @@ PARAMETERS = {
 
 async def read_speech_request(request: Request, max_ref_bytes: int) -> dict:
     if "application/json" not in request.headers.get("content-type", ""):
-        return dict(await request.form())
+        values = dict(await request.form())
+        if "voice_ref" in values:
+            raise HTTPException(422, "voice_ref requires a JSON request")
+        if "ref_audio" in values and not hasattr(values["ref_audio"], "read"):
+            raise HTTPException(422, "ref_audio must be a multipart file")
+        return values
     try:
-        if isinstance(request, Request):
-            limit = 4 * ((max_ref_bytes + 2) // 3) + 1024 * 1024
-            body = bytearray()
-            async for chunk in request.stream():
-                if len(body) + len(chunk) > limit:
-                    raise HTTPException(413, "Speech JSON exceeds the request size limit")
-                body.extend(chunk)
-            values = json.loads(body)
-        else:
-            values = await request.json()
+        limit = 4 * ((max_ref_bytes + 2) // 3) + 1024 * 1024
+        body = bytearray()
+        async for chunk in request.stream():
+            if len(body) + len(chunk) > limit:
+                raise HTTPException(413, "Speech JSON exceeds the request size limit")
+            body.extend(chunk)
+        values = json.loads(body)
     except (ValueError, RecursionError) as exc:
         raise HTTPException(422, "Invalid speech JSON") from exc
     if not isinstance(values, dict):
@@ -73,6 +96,8 @@ def normalize_speech_fields(values: dict) -> tuple[dict, dict[str, str]]:
 
     unknown = sorted(values.keys() - PARAMETERS.keys())
     headers = {"X-Breeze-Unknown-Fields": json.dumps(unknown)} if unknown else {}
+    for field in unknown:
+        del values[field]
     for field, spec in PARAMETERS.items():
         value = values.get(field)
         if value is not None and spec["type"] == "string" and not isinstance(value, str):
@@ -81,8 +106,16 @@ def normalize_speech_fields(values: dict) -> tuple[dict, dict[str, str]]:
     if model is not None and model != MODEL_ID and model not in MODEL_ALIASES:
         raise HTTPException(404, f"Model '{model}' not found")
     seed = values.get("seed")
-    if seed is not None and (isinstance(seed, bool) or not isinstance(seed, (int, str))):
-        raise HTTPException(422, "seed must be an integer")
+    if seed is not None:
+        try:
+            if isinstance(seed, bool) or not isinstance(seed, (int, str)):
+                raise TypeError
+            seed = int(seed)
+            if not 0 <= seed <= 2**32 - 1:
+                raise ValueError
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(422, "seed must be an integer from 0 to 4294967295") from exc
+        values["seed"] = seed
     scale = values.get("guidance_scale")
     if scale is not None:
         try:
@@ -90,7 +123,63 @@ def normalize_speech_fields(values: dict) -> tuple[dict, dict[str, str]]:
                 raise ValueError
         except (ValueError, TypeError, OverflowError) as exc:
             raise HTTPException(422, "guidance_scale must be a finite number") from exc
+    for field, spec in GENERATION_PARAMETERS.items():
+        value = values.get(field)
+        if value is None:
+            values.pop(field, None)
+            continue
+        try:
+            if spec["type"] == "integer":
+                if isinstance(value, bool) or not isinstance(value, (int, str)):
+                    raise ValueError
+                value = int(value)
+            elif spec["type"] == "number":
+                if isinstance(value, bool):
+                    raise ValueError
+                value = float(value)
+            if "enum" in spec and value not in spec["enum"]:
+                raise ValueError
+            if "maximum" in spec and not math.isfinite(value):
+                raise ValueError
+            if "maximum" in spec and value > spec["maximum"]:
+                raise ValueError
+            if "minimum" in spec and value < spec["minimum"]:
+                raise ValueError
+            if "exclusive_minimum" in spec and value <= spec["exclusive_minimum"]:
+                raise ValueError
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise HTTPException(422, f"Invalid {field}; see model parameter limits") from exc
+        values[field] = value
     return values, headers
+
+
+class PcmChunks:
+    """Keep the first audio write immediate, and combine later codec chunks."""
+
+    def __init__(self, frame_limit: int | None, policy: str) -> None:
+        self.frame_limit = frame_limit or 0
+        self.target = min(self.frame_limit, 2) if policy == "grow" else self.frame_limit
+        self._pending = bytearray()
+        self._frames = 0
+        self._sent_first = False
+
+    def push(self, pcm: bytes, frames: int) -> tuple[bytes, ...]:
+        if not self.target or not self._sent_first:
+            self._sent_first = True
+            return (pcm,)
+        ready = self.flush() if self._frames + frames > self.target else ()
+        self._pending.extend(pcm)
+        self._frames += frames
+        return ready + (self.flush() if self._frames >= self.target else ())
+
+    def flush(self) -> tuple[bytes, ...]:
+        if not self._pending:
+            return ()
+        ready = bytes(self._pending)
+        self._pending.clear()
+        self._frames = 0
+        self.target = min(self.frame_limit, self.target * 2)
+        return (ready,)
 
 
 def decode_voice_ref(value: object, limit: int) -> bytes:

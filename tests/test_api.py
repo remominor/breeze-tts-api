@@ -60,8 +60,8 @@ class _JsonRequest:
         self.body = body
         self.headers = {"content-type": "application/json"}
 
-    async def json(self) -> dict:
-        return self.body
+    async def stream(self):
+        yield json.dumps(self.body).encode()
 
     async def is_disconnected(self) -> bool:
         return False
@@ -1234,3 +1234,53 @@ def test_sse_error_does_not_report_completion(monkeypatch) -> None:
     assert json.loads(response.text.removeprefix("data: "))["type"] == "error"
     assert "speech.audio.done" not in response.text
     assert "[DONE]" not in response.text
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_generation_limit_is_shared_across_standalone_segments(monkeypatch, stream) -> None:
+    import breeze_infer.api as api_module
+
+    _configure_fake_speech_state(monkeypatch)
+    monkeypatch.setattr(api_module, "estimate_speech_frames", lambda _tokenizer, text: 1500 if text == "Long prompt" else 1)
+    monkeypatch.setattr(api_module, "split_text_to_fit", lambda *_args: ["One", "Two", "Three"])
+    limits = []
+
+    def synthesize(_inputs, *, max_frames, sampling, **_kwargs):
+        limits.append(max_frames)
+        assert sampling.temperature == 0.65
+        for _ in range(min(max_frames, 2)):
+            yield SimpleNamespace(audio=np.array([0.25], dtype=np.float32), codec_frames=1)
+
+    monkeypatch.setattr(app.state.runtime, "iter_audio_chunks", synthesize)
+    response = TestClient(app).post("/v1/audio/speech", json={
+        "input": "Long prompt", "max_tokens": 3, "temperature": 0.65,
+        "response_format": "pcm", "stream": stream,
+    })
+    assert response.status_code == 200
+    assert limits == [3, 1]
+    assert len(response.content) == 6
+
+
+@pytest.mark.parametrize(("policy", "lengths"), [("fixed", [1, 4, 3]), ("grow", [1, 2, 4, 1])])
+def test_coalesced_sse_keeps_audio_bytes_and_flushes_tail(monkeypatch, policy, lengths) -> None:
+    _configure_fake_speech_state(monkeypatch)
+
+    def synthesize(*_args, **_kwargs):
+        for index in range(8):
+            yield SimpleNamespace(audio=np.array([index / 10], dtype=np.float32), codec_frames=1)
+
+    monkeypatch.setattr(app.state.runtime, "iter_audio_chunks", synthesize)
+    client = TestClient(app)
+    request = {"input": "Hello", "stream_format": "sse"}
+    baseline = client.post("/v1/audio/speech", json=request)
+
+    def pcm_events(response):
+        decoded = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: {")]
+        return [base64.b64decode(event["audio"]) for event in decoded if event["type"] == "speech.audio.delta"]
+
+    response = client.post("/v1/audio/speech", json={
+        **request, "stream_frames_per_event": 4, "stream_chunk_policy": policy,
+    })
+    parts = pcm_events(response)
+    assert [len(part) // 2 for part in parts] == lengths
+    assert b"".join(parts) == b"".join(pcm_events(baseline))

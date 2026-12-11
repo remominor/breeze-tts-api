@@ -57,9 +57,12 @@ from breeze_infer.runtime import (
 from breeze_infer.speech_contract import (
     ALIASES,
     AUDIO_FORMATS,
+    MAX_GENERATION_FRAMES,
     MODEL_ALIASES,
     MODEL_ID,
     PARAMETERS,
+    SAMPLING_PARAMETERS,
+    PcmChunks,
     decode_voice_ref,
     normalize_speech_fields,
     read_speech_request,
@@ -75,13 +78,17 @@ from models.continuation_streaming import (
     ContinuationContextError,
     ContinuationStreamingRuntime,
 )
-from models.fast_streaming import FastBreezeStreamingRuntime, FastStreamingConfig
+from models.fast_streaming import (
+    FastBreezeStreamingRuntime,
+    FastStreamingConfig,
+    SamplingOverrides,
+)
 from models.warmup_profile import load_warmup_profile
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FAST_CONFIG = REPO_ROOT / "configs" / "fast.json"
 DEFAULT_CFG_SCALE = 1.0
-MAX_NEW_TOKENS = 1500
+MAX_NEW_TOKENS = MAX_GENERATION_FRAMES
 MAX_SEQ_LEN = 2048
 REPETITION_PENALTY = 1.1
 CONTEXT_SAFETY_FRAMES = 64
@@ -193,11 +200,26 @@ def _speech_delivery(form: dict) -> tuple[str, bool, str, bool]:
         raise HTTPException(422, "SSE requires response_format=pcm")
     if stream and audio_format not in {"wav", "pcm"}:
         raise HTTPException(422, "Streaming supports response_format=wav or pcm")
+    if not stream and ("stream_frames_per_event" in form or "stream_chunk_policy" in form):
+        raise HTTPException(422, "Chunk options require streaming")
+    if "stream_chunk_policy" in form and "stream_frames_per_event" not in form:
+        raise HTTPException(422, "stream_chunk_policy requires stream_frames_per_event")
     try:
         include_timing = _parse_stream(form.get("include_timing", False))
     except HTTPException as exc:
         raise HTTPException(422, "include_timing must be a boolean") from exc
     return stream_format, stream, audio_format, include_timing
+
+
+def _generation_options(form: dict) -> tuple[dict, tuple]:
+    overrides = {
+        key: form[key] for key, spec in SAMPLING_PARAMETERS.items()
+        if key in form and form[key] != spec["default"]
+    }
+    options = {"sampling": SamplingOverrides(**overrides)} if overrides else {}
+    if "max_tokens" in form:
+        options["max_frames"] = form["max_tokens"]
+    return options, tuple(overrides.items())
 
 
 def _response_timing_headers(started: float, first_audio_at: float | None) -> dict[str, str]:
@@ -1148,6 +1170,7 @@ async def speech(request: Request):
         return await _continuation_speech(request, values)
     form, response_headers = normalize_speech_fields(values)
     stream_format, stream, response_format, include_timing = _speech_delivery(form)
+    generation, _ = _generation_options(form)
     upload = form.get("ref_audio")
     inline_ref = form.get("voice_ref")
     if inline_ref is not None and hasattr(upload, "read"):
@@ -1321,6 +1344,11 @@ async def speech(request: Request):
                 cancel_event = threading.Event()
                 sentinel = object()
                 deferred_finish = False
+                output = PcmChunks(
+                    form.get("stream_frames_per_event"), form.get("stream_chunk_policy", "grow")
+                )
+                remaining_frames = generation.get("max_frames")
+                segment_options = generation.copy()
 
                 def finish_after_pending_next(
                     pending_task: asyncio.Task, pending_iterator
@@ -1367,6 +1395,10 @@ async def speech(request: Request):
                 try:
                     active_runtime = app.state.runtime
                     for segment_index, inputs in enumerate(inputs_by_segment):
+                        if remaining_frames is not None:
+                            if remaining_frames <= 0:
+                                break
+                            segment_options["max_frames"] = remaining_frames
                         segment_request_id = f"{request_id}-{segment_index}"
                         # Breeze sampling can drift noticeably when one long
                         # request carries RNG state across independent model
@@ -1390,6 +1422,7 @@ async def speech(request: Request):
                             request_id=segment_request_id,
                             seed=seed,
                             cancel_event=cancel_event,
+                            **segment_options,
                         )
                         try:
                             while not cancel_event.is_set():
@@ -1417,6 +1450,8 @@ async def speech(request: Request):
                                     break
                                 if cancel_event.is_set():
                                     break
+                                if remaining_frames is not None:
+                                    remaining_frames -= chunk.codec_frames
                                 item = _pcm16(chunk.audio)
                                 if not item:
                                     continue
@@ -1425,7 +1460,8 @@ async def speech(request: Request):
                                 pcm_bytes += len(item)
                                 _collect_chunk_timings(internal_timings, chunk)
                                 chunk_count += 1
-                                yield sse_delta(item) if stream_format == "sse" else item
+                                for pcm in output.push(item, getattr(chunk, "codec_frames", 1)):
+                                    yield sse_delta(pcm) if stream_format == "sse" else pcm
                         finally:
                             # Close on send errors as well as disconnects;
                             # a paused async response otherwise leaves the
@@ -1442,6 +1478,8 @@ async def speech(request: Request):
                             return
                     if chunk_count == 0:
                         raise RuntimeError("Breeze produced an empty audio response")
+                    for pcm in output.flush():
+                        yield sse_delta(pcm) if stream_format == "sse" else pcm
                     if stream_format == "sse":
                         yield sse_done(started, first_audio_at, include_timing)
                     _record_successful_request(
@@ -1499,7 +1537,13 @@ async def speech(request: Request):
         chunks = []
         first_audio_at: float | None = None
         internal_timings: dict[str, float] = {}
+        remaining_frames = generation.get("max_frames")
+        segment_options = generation.copy()
         for segment_index, inputs in enumerate(inputs_by_segment):
+            if remaining_frames is not None:
+                if remaining_frames <= 0:
+                    break
+                segment_options["max_frames"] = remaining_frames
             set_all_seeds(seed)
             logger.info(
                 "Breeze segment synthesis: request_id=%s segment=%d/%d "
@@ -1512,8 +1556,10 @@ async def speech(request: Request):
                 "ref_audio_codes" in ref_request,
             )
             for chunk in active_runtime.iter_audio_chunks(
-                inputs, request_id=f"{request_id}-{segment_index}", seed=seed
+                inputs, request_id=f"{request_id}-{segment_index}", seed=seed, **segment_options
             ):
+                if remaining_frames is not None:
+                    remaining_frames -= chunk.codec_frames
                 item = _pcm16(chunk.audio)
                 if item:
                     if first_audio_at is None:
@@ -1587,6 +1633,7 @@ async def _continuation_speech(request: Request, values: dict):
     """Generate one complete text chunk on a retained Breeze causal history."""
     form, response_headers = normalize_speech_fields(values)
     stream_format, stream, response_format, include_timing = _speech_delivery(form)
+    generation, sampling_fingerprint = _generation_options(form)
     upload = form.get("ref_audio")
     if (hasattr(upload, "filename") and upload.filename) or form.get("voice_ref") is not None:
         raise HTTPException(422, "Continuation supports voice design and saved clone profiles only")
@@ -1701,6 +1748,7 @@ async def _continuation_speech(request: Request, values: dict):
             seed=seed,
             cfg_mode="no_cfg" if scale == 1.0 else "single_cfg",
             sample_rate=sample_rate,
+            sampling=sampling_fingerprint,
         )
         try:
             operation, restarted = app.state.continuations.classify(
@@ -1715,6 +1763,8 @@ async def _continuation_speech(request: Request, values: dict):
         replaced_session = app.state.continuations.session if restarted else None
 
         estimated_frames = estimate_speech_frames(app.state.tokenizer, text)
+        if "max_frames" in generation:
+            estimated_frames = min(estimated_frames, generation["max_frames"])
         inputs = None
         if operation == "start":
             initial_request = {
@@ -1784,6 +1834,7 @@ async def _continuation_speech(request: Request, values: dict):
                     estimated_audio_frames=estimated_frames,
                     context_safety_frames=CONTEXT_SAFETY_FRAMES,
                     cancel_event=cancel_event,
+                    **generation,
                 )
             return app.state.continuations.runtime.iter_continue(
                 managed.runtime_state,
@@ -1792,6 +1843,7 @@ async def _continuation_speech(request: Request, values: dict):
                 context_safety_frames=CONTEXT_SAFETY_FRAMES,
                 cancel_event=cancel_event,
                 prepared_text_inputs=prepared_text_inputs,
+                **generation,
             )
 
         def record_success(
@@ -1846,8 +1898,10 @@ async def _continuation_speech(request: Request, values: dict):
                     finish_request()
                     return
                 pcm_bytes = 0
-                chunk_count = 0
                 generated_chunk_count = 0
+                output = PcmChunks(
+                    form.get("stream_frames_per_event"), form.get("stream_chunk_policy", "grow")
+                )
                 first_audio_at: float | None = None
                 gap_prefix = segment_gap_pcm
                 cancel_event = threading.Event()
@@ -1928,8 +1982,8 @@ async def _continuation_speech(request: Request, values: dict):
                         if first_audio_at is None:
                             first_audio_at = time.perf_counter()
                         pcm_bytes += len(item)
-                        yield sse_delta(item) if stream_format == "sse" else item
-                        chunk_count += 1
+                        for pcm in output.push(item, getattr(chunk, "codec_frames", 1)):
+                            yield sse_delta(pcm) if stream_format == "sse" else pcm
                         generated_chunk_count += 1
                         if disconnected:
                             failure_status = "cancelled"
@@ -1939,6 +1993,8 @@ async def _continuation_speech(request: Request, values: dict):
                         return
                     if generated_chunk_count == 0:
                         raise RuntimeError("Breeze produced an empty audio response")
+                    for pcm in output.flush():
+                        yield sse_delta(pcm) if stream_format == "sse" else pcm
                     if stream_format == "sse":
                         yield sse_done(started, first_audio_at, include_timing)
                     if disconnected:

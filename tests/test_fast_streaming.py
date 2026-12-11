@@ -176,3 +176,24 @@ def test_single_cfg_merges_cond_and_uncond_in_one_batched_text_path() -> None:
 
     assert eager_branch.branch_batch_size == 2
     assert len(runtime.model.calls) == 2
+
+
+def test_request_sampling_does_not_leak_depth_or_backbone_settings():
+    from types import SimpleNamespace
+
+    from models.fast_streaming import FastStreamingConfig, SamplingOverrides
+
+    runtime = object.__new__(FastBreezeStreamingRuntime)
+    runtime.config = FastStreamingConfig()
+    config = SimpleNamespace(temperature=0.9, top_k=50, top_p=1.0, do_sample=True)
+    runtime.model = SimpleNamespace(
+        generation_config=config, depth_decoder=SimpleNamespace(generation_config=config)
+    )
+    baseline = runtime.request_sampling()
+    backbone, depth, penalty = runtime.request_sampling(
+        SamplingOverrides(temperature=0.7, depth_top_k=5, repetition_penalty=1.3)
+    )
+    assert backbone == {**baseline[0], "temperature": 0.7}
+    assert depth == {**baseline[1], "top_k": 5}
+    assert penalty == 1.3
+    assert runtime.request_sampling() == baseline

@@ -60,6 +60,17 @@ class FastStreamingConfig:
 
 
 @dataclass(frozen=True)
+class SamplingOverrides:
+    temperature: float | None = None
+    top_k: int | None = None
+    top_p: float | None = None
+    depth_temperature: float | None = None
+    depth_top_k: int | None = None
+    depth_top_p: float | None = None
+    repetition_penalty: float | None = None
+
+
+@dataclass(frozen=True)
 class FastStreamingChunk:
     audio: np.ndarray
     sample_rate: int
@@ -265,6 +276,24 @@ class FastBreezeStreamingRuntime:
             "top_p": float(_value("top_p", self.config.top_p, 1.0)),
             "do_sample": bool(_value("do_sample", self.config.do_sample, True)),
         }
+
+    def request_sampling(
+        self, sampling: SamplingOverrides | None = None,
+    ) -> tuple[dict[str, Any], dict[str, Any], float]:
+        backbone = self._sampling_params(self.model.generation_config)
+        depth = self._sampling_params(self.model.depth_decoder.generation_config)
+        penalty = self.config.repetition_penalty
+        if sampling is not None:
+            for key in ("temperature", "top_k", "top_p"):
+                value = getattr(sampling, key)
+                if value is not None:
+                    backbone[key] = value
+                value = getattr(sampling, f"depth_{key}")
+                if value is not None:
+                    depth[key] = value
+            if sampling.repetition_penalty is not None:
+                penalty = sampling.repetition_penalty
+        return backbone, depth, penalty
 
     def _ensure_graphs(
         self,
@@ -801,6 +830,8 @@ class FastBreezeStreamingRuntime:
         seed: int | None = None,
         cancel_event: threading.Event | None = None,
         frame_observer: Callable[[torch.Tensor], None] | None = None,
+        sampling: SamplingOverrides | None = None,
+        max_frames: int | None = None,
     ) -> Iterator[FastStreamingChunk]:
         """Yield audio chunks, stopping promptly when ``cancel_event`` is set.
 
@@ -818,8 +849,7 @@ class FastBreezeStreamingRuntime:
         request_id = request_id or f"local-{uuid.uuid4().hex}"
         codec.open_request(request_id, reset=True, is_first_decode=True)
 
-        backbone_params = self._sampling_params(self.model.generation_config)
-        depth_params = self._sampling_params(self.model.depth_decoder.generation_config)
+        backbone_params, depth_params, penalty = self.request_sampling(sampling)
         chunk_buffer: list[torch.Tensor] = []
         chunk_index = 0
         total_frames = 0
@@ -938,7 +968,10 @@ class FastBreezeStreamingRuntime:
                 # A complete codec frame can be decoded immediately. Emit it
                 # before computing the next backbone token so that one full
                 # backbone decode step is no longer on the TTFA critical path.
-                reached_limit = step_idx == self.config.max_new_tokens - 1
+                reached_frame_limit = (
+                    max_frames is not None and total_frames + len(chunk_buffer) >= max_frames
+                )
+                reached_limit = reached_frame_limit or step_idx == self.config.max_new_tokens - 1
                 chunk_ready = len(chunk_buffer) >= self._codec_chunk_frames
                 if chunk_ready or reached_limit:
                     if chunk_buffer:
@@ -985,12 +1018,13 @@ class FastBreezeStreamingRuntime:
                         chunk_index += 1
                         t_chunk = time.perf_counter()
                     if reached_limit:
-                        logger.warning(
-                            "Breeze generation stopped at max_new_tokens: "
-                            "request_id=%s max_new_tokens=%d",
-                            request_id,
-                            self.config.max_new_tokens,
-                        )
+                        if not reached_frame_limit:
+                            logger.warning(
+                                "Breeze generation stopped at max_new_tokens: "
+                                "request_id=%s max_new_tokens=%d",
+                                request_id,
+                                self.config.max_new_tokens,
+                            )
                         break
 
                 frame_for_backbone = frame.view(1, 1, -1)
@@ -1005,7 +1039,7 @@ class FastBreezeStreamingRuntime:
                 token = sample_logits(
                     logits,
                     token_history=backbone_token_history[: step_idx + 1],
-                    repetition_penalty=self.config.repetition_penalty,
+                    repetition_penalty=penalty,
                     suppress_tokens=self._reserved_codec_token_ids,
                     **backbone_params,
                 ).view(1)

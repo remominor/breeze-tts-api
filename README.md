@@ -263,6 +263,26 @@ ADTS AAC as `audio/aac`. The compressed formats require `ffmpeg` with the
 corresponding encoders, which the Docker image includes. Opus output is
 48 kHz, while the other formats use the model's sample rate.
 
+#### Generation and streaming controls
+
+Set `temperature`, `top_k`, `top_p`, or `repetition_penalty` to tune backbone
+sampling. Use `depth_temperature`, `depth_top_k`, and `depth_top_p` to tune
+the depth decoder separately. Omitted options retain the server's existing
+sampling defaults. See model parameter discovery for bounds.
+
+Set `max_tokens` (alias `max_frames`) to cap new acoustic frames. A standalone
+request shares one budget across all text segments. Each continuation append
+gets a fresh budget. Sampling settings are part of the continuation identity,
+so changes follow the configured continuation mismatch policy. Frame budgets
+and HTTP chunk sizes can change per append.
+
+For SSE or raw streaming, `stream_frames_per_event` sets the target audio chunk
+size in generated frames. Set `stream_chunk_policy` to `fixed` for a constant
+target or `grow` to start with smaller chunks and increase to the target.
+The first codec chunk is sent immediately. Breeze combines later codec chunks
+without splitting them or changing the PCM samples. One codec chunk can exceed
+the target if it already contains several frames.
+
 ### Experimental stateful continuation
 
 Pass `continuation_id` to `POST /v1/audio/speech` to keep the Breeze backbone,

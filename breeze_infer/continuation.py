@@ -40,6 +40,7 @@ class ContinuationFingerprint:
     seed: int
     cfg_mode: str
     sample_rate: int
+    sampling: tuple[tuple[str, int | float], ...] = ()
 
     def mismatch(self, other: ContinuationFingerprint) -> str | None:
         labels = {
@@ -52,6 +53,7 @@ class ContinuationFingerprint:
             "cfg_mode": "CFG mode",
             "template": "template",
             "sample_rate": "sample rate",
+            "sampling": "sampling settings",
         }
         for field, label in labels.items():
             if getattr(self, field) != getattr(other, field):

@@ -26,8 +26,8 @@ class _Request:
         self.body = body
         self.headers = {"content-type": "application/json"}
 
-    async def json(self):
-        return self.body
+    async def stream(self):
+        yield json.dumps(self.body).encode()
 
     async def is_disconnected(self) -> bool:
         return False
@@ -613,3 +613,18 @@ def test_sse_followup_prefixes_silence_to_first_audio_event() -> None:
     assert base64.b64decode(first_event["audio"]) == bytes(
         24_000 * 10 // 1000 * 2
     ) + expected_audio
+
+
+def test_each_append_gets_its_own_budget_but_keeps_sampling(configured, monkeypatch):
+    calls = []
+    for operation in ("start", "continue"):
+        def capture(state, _inputs, *, max_frames, sampling, operation=operation, **_kwargs):
+            calls.append((operation, max_frames, sampling.temperature))
+            return configured._chunks(state, operation)
+
+        monkeypatch.setattr(configured, f"iter_{operation}", capture)
+    asyncio.run(continuation_speech(_Request(_payload(max_tokens=2, temperature=0.7))))
+    asyncio.run(continuation_speech(_Request(_payload(max_tokens=3, temperature=0.7))))
+    with pytest.raises(HTTPException, match="sampling settings"):
+        asyncio.run(continuation_speech(_Request(_payload(max_tokens=3, temperature=0.8))))
+    assert calls == [("start", 2, 0.7), ("continue", 3, 0.7)]

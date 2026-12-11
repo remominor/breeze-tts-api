@@ -11,7 +11,11 @@ from models.continuation_streaming import (
     ContinuationRuntimeSession,
     ContinuationStreamingRuntime,
 )
-from models.fast_streaming import FastCfgSelection
+from models.fast_streaming import (
+    FastBreezeStreamingRuntime,
+    FastCfgSelection,
+    SamplingOverrides,
+)
 
 
 class _Graph:
@@ -66,6 +70,8 @@ class _Runtime:
             device=torch.device("cpu"),
         )
         self._codec_value = _Codec()
+
+    request_sampling = FastBreezeStreamingRuntime.request_sampling
 
     def _codec(self):
         return self._codec_value
@@ -247,3 +253,43 @@ def test_codec_lifetime_spans_logical_requests_and_closes_once() -> None:
     ]
     assert runtime._codec_value.closed == ["continuation-one"]
     assert graph.reset_count == 1
+
+
+def test_frame_cap_commits_retained_cache_and_allows_another_append(monkeypatch):
+    runtime = _Runtime()
+    runtime.config.repetition_penalty = 1.1
+    runtime.config.max_new_tokens = 8
+    runtime.model.config.vocab_size = 8
+    runtime.model.config.codebook_pad_token_id = 99
+    runtime.model.generation_config = object()
+    runtime.model.depth_decoder = SimpleNamespace(generation_config=object())
+    runtime._sampling_params = lambda _config: {"temperature": 0.9, "top_k": 50, "top_p": 1.0}
+    params = []
+
+    def depth(*_args, **kwargs):
+        params.append(kwargs)
+        return torch.tensor([[2]])
+
+    runtime._depth_decoder_graph = SimpleNamespace(run=depth)
+    runtime._reserved_codec_token_ids = ()
+    runtime.codec_chunk_frames = 2
+    graph = _Graph()
+    graph.run = lambda *_args, **_kwargs: (torch.ones(2, 1, 4), torch.zeros(1, 9))
+    continuation = ContinuationStreamingRuntime(runtime)
+    state = _session(graph)
+    monkeypatch.setattr(continuation_module, "sample_logits", lambda *_args, **_kwargs: torch.tensor(1))
+    monkeypatch.setattr(continuation, "_decode_frames", lambda _state, frames, **_kwargs: len(frames))
+    monkeypatch.setattr(continuation, "_capture_rng", lambda _state: None)
+
+    for budget in (2, 3):
+        decoded = list(continuation._generate(
+            state, torch.ones(2, 1, 4), torch.zeros(1, 9),
+            cancel_event=None, base_timing={}, max_frames=budget,
+            sampling=SamplingOverrides(depth_temperature=0.6, depth_top_k=7),
+        ))
+        assert sum(decoded) == budget
+
+    assert state.cache_length == 9
+    assert state.generated_frames == 5
+    assert state.chunk_index == 2
+    assert all(param["temperature"] == 0.6 and param["top_k"] == 7 for param in params)
