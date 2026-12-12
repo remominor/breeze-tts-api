@@ -1240,6 +1240,31 @@ def test_raw_stream_defaults_to_pcm_and_rejects_wav(monkeypatch) -> None:
     assert rejected.status_code == 422
 
 
+def test_frame_limit_completion_in_sse_and_completed_audio(monkeypatch) -> None:
+    _configure_fake_speech_state(monkeypatch)
+
+    def synthesize(_inputs, **_kwargs):
+        yield SimpleNamespace(audio=np.array([0.25], dtype=np.float32), codec_frames=1)
+
+    monkeypatch.setattr(app.state.runtime, "iter_audio_chunks", synthesize)
+    client = TestClient(app)
+    payload = {"input": "Hello", "max_tokens": 1}
+    sse = client.post("/v1/audio/speech", json={**payload, "stream_format": "sse"})
+    done = next(
+        json.loads(line[6:]) for line in sse.text.splitlines()
+        if line.startswith("data: {") and "speech.audio.done" in line
+    )
+    assert done["finish_reason"] == "length"
+    assert done["generated_frames"] == 1
+    completed = client.post("/v1/audio/speech", json={
+        **payload, "response_format": "b64_json",
+    })
+    assert completed.json()["finish_reason"] == "length"
+    assert completed.json()["generated_frames"] == 1
+    assert completed.headers["X-Breeze-Finish-Reason"] == "length"
+    assert completed.headers["X-Breeze-Generated-Frames"] == "1"
+
+
 def test_generation_options_use_effective_runtime_defaults() -> None:
     import breeze_infer.api as api_module
 
@@ -1354,3 +1379,25 @@ def test_coalesced_sse_keeps_audio_bytes_and_flushes_tail(monkeypatch, policy, l
     parts = pcm_events(response)
     assert [len(part) // 2 for part in parts] == lengths
     assert b"".join(parts) == b"".join(pcm_events(baseline))
+
+
+def test_initial_buffer_only_delays_first_audio_event(monkeypatch) -> None:
+    _configure_fake_speech_state(monkeypatch)
+
+    def synthesize(*_args, **_kwargs):
+        for index in range(5):
+            yield SimpleNamespace(audio=np.array([index / 10], dtype=np.float32), codec_frames=1)
+
+    monkeypatch.setattr(app.state.runtime, "iter_audio_chunks", synthesize)
+    client = TestClient(app)
+    response = client.post("/v1/audio/speech", json={
+        "input": "Hello", "stream_format": "sse", "stream_initial_buffer_frames": 3,
+    })
+    events = [json.loads(line[6:]) for line in response.text.splitlines()
+              if line.startswith("data: {")]
+    audio = [base64.b64decode(event["audio"]) for event in events
+             if event["type"] == "speech.audio.delta"]
+    assert [len(part) // 2 for part in audio] == [3, 1, 1]
+    assert app.state.metrics["last_request"]["generated_frames"] == 5
+    assert app.state.metrics["last_request"]["codec_chunks"] == 5
+    assert app.state.metrics["last_request"]["emitted_audio_events"] == 3

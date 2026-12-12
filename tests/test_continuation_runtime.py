@@ -288,6 +288,8 @@ def test_frame_cap_commits_retained_cache_and_allows_another_append(monkeypatch)
             sampling=SamplingOverrides(depth_temperature=0.6, depth_top_k=7),
         ))
         assert sum(decoded) == budget
+        assert state.last_timing["finish_reason"] == "length"
+        assert state.last_timing["generated_frames"] == budget
 
     assert state.cache_length == 9
     assert state.generated_frames == 5

@@ -40,3 +40,18 @@ def test_adaptive_split_merges_only_while_budget_allows() -> None:
         "One short sentence. Two short sentences.",
         "A longer final sentence.",
     ]
+
+
+def test_newline_boundary_and_vocal_tag_survive_splitting() -> None:
+    chunks = split_text_to_fit(
+        "First line.\nSecond line with (laugh) tag.", lambda value: len(value) <= 20
+    )
+    assert chunks == ["First line.\n", "Second line with", "(laugh) tag."]
+    assert "".join(chunks).replace(" ", "") == "Firstline.\nSecondlinewith(laugh)tag."
+
+
+def test_multiword_vocal_tag_is_atomic() -> None:
+    chunks = split_text_to_fit(
+        "Hello (clears throat) world again.", lambda value: len(value) <= 15
+    )
+    assert chunks == ["Hello", "(clears throat)", "world again."]

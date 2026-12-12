@@ -49,6 +49,21 @@ def test_bundled_config_covers_no_cfg_and_guided_fast_paths() -> None:
     assert voice_direction_text_lengths == [32, 64, 96, 128, 160, 256]
 
 
+@pytest.mark.parametrize("declared", [[1, 2], [2, 1], [1, 2, 1]])
+def test_depth_batches_are_canonical_in_warmup_and_serialization(declared) -> None:
+    payload = _payload()
+    payload["stages"]["depth_decoder"]["graphs"] = [
+        {"batch_size": size} for size in declared
+    ]
+    profile = parse_warmup_profile(payload)
+    assert profile.depth_decoder_batch_sizes == (1, 2)
+    serialized = profile.to_dict()
+    assert serialized["stages"]["depth_decoder"]["graphs"] == [
+        {"batch_size": 1}, {"batch_size": 2},
+    ]
+    assert parse_warmup_profile(serialized).depth_decoder_batch_sizes == (1, 2)
+
+
 def test_config_requires_decode_graph_for_each_cfg_shape() -> None:
     payload = _payload()
     payload["service"]["cfg_scales"] = [1.0, 4.0]

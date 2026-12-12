@@ -221,7 +221,7 @@ routes. SSE defaults to raw signed 16-bit little-endian PCM. You can also send
 ```text
 data: {"type":"speech.audio.delta","audio":"<base64 PCM>"}
 
-data: {"type":"speech.audio.done","usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0}}
+data: {"type":"speech.audio.done","usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0},"finish_reason":"eos","generated_frames":42}
 
 data: [DONE]
 ```
@@ -236,6 +236,10 @@ report OpenAI-equivalent token usage and returns zero in those fields.
 Add `include_timing: true` to include Breeze timing in the successful SSE
 completion event. The `first_audio_ms` and `total_ms` values measure time on
 the server. Completed audio responses expose timing in `Server-Timing`.
+The SSE completion event always includes `finish_reason` (`eos` or `length`)
+and `generated_frames`. Completed binary audio includes the same values in
+`X-Breeze-Finish-Reason` and `X-Breeze-Generated-Frames`; `b64_json` includes
+them as JSON fields. Raw PCM streams carry audio bytes only.
 
 #### Request options and Base64 audio
 
@@ -248,6 +252,11 @@ profile names. Existing request aliases remain available, and `instruct` is
 an alias for `instructions`. Conflicting values for a field and its alias
 return HTTP 422. Unknown fields are ignored during the transition and listed
 as a JSON array in the `X-Breeze-Unknown-Fields` response header.
+Set `strict_fields: true` in the request body to reject unknown top-level or
+nested fields with HTTP 422. Generation settings may be grouped under
+`options`; a top-level value takes precedence over the same nested value.
+The discovery response also reports the loaded checkpoint's SHA-256 digest
+and effective runtime settings when a model is loaded.
 
 For a complete response, `response_format` accepts `wav` (default), `pcm`,
 `mp3`, `opus`, `aac`, and `b64_json`. The JSON result has an `audio` field
@@ -279,9 +288,17 @@ and HTTP chunk sizes can change per append.
 For SSE or raw streaming, `stream_frames_per_event` sets the target audio chunk
 size in generated frames. Set `stream_chunk_policy` to `fixed` for a constant
 target or `grow` to start with smaller chunks and increase to the target.
-The first codec chunk is sent immediately. Breeze combines later codec chunks
+The first codec chunk is sent immediately by default. Set
+`stream_initial_buffer_frames` to buffer only the first event until at least
+that many generated frames are available. Breeze combines later codec chunks
 without splitting them or changing the PCM samples. One codec chunk can exceed
 the target if it already contains several frames.
+`/metrics` reports generated frames, codec chunks, and emitted audio events
+separately, including the last request's first emission time.
+
+Native Breeze generation accepts a supplied `audio_tokenizer` for audio output.
+It applies repetition penalty to generated audio tokens and rejects unsupported
+N-gram blocking. Code-only generation does not require an audio decoder.
 
 ### Experimental stateful continuation
 
@@ -462,7 +479,7 @@ limit.
 ## Development
 
 ```bash
-uv run --offline python -m pytest -q
+uv run --offline python -m pytest -q tests
 uv run --offline python -m ruff check breeze_infer models tests infer.py
 ```
 

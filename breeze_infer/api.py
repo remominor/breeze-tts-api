@@ -32,6 +32,7 @@ from starlette.background import BackgroundTask
 from starlette.types import Receive, Scope, Send
 
 from breeze_infer.audio import encode_prompt_audio
+from breeze_infer.checkpoint_identity import checkpoint_digest
 from breeze_infer.continuation import (
     ContinuationBusyError,
     ContinuationFingerprint,
@@ -200,7 +201,9 @@ def _speech_delivery(form: dict) -> tuple[str, bool, str, bool]:
         raise HTTPException(422, "SSE requires response_format=pcm")
     if stream and audio_format != "pcm":
         raise HTTPException(422, "Streaming requires response_format=pcm")
-    if not stream and ("stream_frames_per_event" in form or "stream_chunk_policy" in form):
+    if not stream and any(name in form for name in (
+        "stream_frames_per_event", "stream_chunk_policy", "stream_initial_buffer_frames"
+    )):
         raise HTTPException(422, "Chunk options require streaming")
     if "stream_chunk_policy" in form and "stream_frames_per_event" not in form:
         raise HTTPException(422, "stream_chunk_policy requires stream_frames_per_event")
@@ -244,8 +247,26 @@ def _response_timing_headers(started: float, first_audio_at: float | None) -> di
     )}
 
 
+def _completion_metadata(
+    generated_frames: int, max_frames: int | None,
+    finish_reason: str | None = None,
+) -> dict[str, str | int]:
+    reason = finish_reason or (
+        "length" if max_frames is not None and generated_frames >= max_frames else "eos"
+    )
+    return {"finish_reason": reason, "generated_frames": generated_frames}
+
+
+def _completion_headers(completion: dict[str, str | int]) -> dict[str, str]:
+    return {
+        "X-Breeze-Finish-Reason": str(completion["finish_reason"]),
+        "X-Breeze-Generated-Frames": str(completion["generated_frames"]),
+    }
+
+
 def _encode_audio_response(
-    pcm: bytes, sample_rate: int, audio_format: str
+    pcm: bytes, sample_rate: int, audio_format: str,
+    completion: dict[str, str | int] | None = None,
 ) -> tuple[bytes, str, int]:
     if audio_format == "wav":
         return _wav(pcm, sample_rate), "audio/wav", sample_rate
@@ -253,6 +274,8 @@ def _encode_audio_response(
         return pcm, "audio/pcm", sample_rate
     if audio_format == "b64_json":
         output = {"audio": base64.b64encode(_wav(pcm, sample_rate)).decode(), "format": "wav"}
+        if completion:
+            output.update(completion)
         return json.dumps(output).encode(), "application/json", sample_rate
 
     codec, container, media_type = {
@@ -457,6 +480,7 @@ def _load_app(app: FastAPI, settings: ApiSettings) -> None:
             ttl_seconds=settings.continuation_ttl_seconds,
             mismatch_policy=settings.continuation_mismatch_policy,
         )
+        identity = checkpoint_digest(settings.model, settings.weights)
     except Exception as exc:  # noqa: BLE001 - cleanup must cover all load failures
         # A failed warmup's traceback contains graph/runtime ``self`` values.
         # Let this handler finish before cache cleanup so its exception frame
@@ -479,6 +503,7 @@ def _load_app(app: FastAPI, settings: ApiSettings) -> None:
         app.state.runtime,
         app.state.continuations,
     ) = tokenizer, model, audio_tokenizer, runtime, continuations
+    app.state.checkpoint_digest = identity
 
 
 def _model_is_loaded(app: FastAPI) -> bool:
@@ -605,6 +630,7 @@ def _unload_app(app: FastAPI) -> bool:
     app.state.model = None
     app.state.audio_tokenizer = None
     app.state.continuations = None
+    app.state.checkpoint_digest = None
     app.state.model_load_error = None
     # ``manager`` owns a continuation runtime, which owns the model. Drop the
     # local reference before collecting; clearing app.state alone is not enough.
@@ -653,6 +679,7 @@ async def _lifespan(app: FastAPI):
     app.state.model = None
     app.state.audio_tokenizer = None
     app.state.continuations = None
+    app.state.checkpoint_digest = None
     app.state.model_load_error = None
     app.state.start_time = time.monotonic()
     start_unloaded = os.environ.pop(_START_UNLOADED_ENV, None) == "1"
@@ -867,6 +894,9 @@ def metrics() -> dict:
             "latency_ms": latency,
             "ttfa_ms": ttfa,
             "rtf": rtf,
+            "generated_frames": stats_snapshot(values, "generated_frames"),
+            "codec_chunks": stats_snapshot(values, "codec_chunks"),
+            "emitted_audio_events": stats_snapshot(values, "emitted_audio_events"),
         },
         "continuation": {
             **{
@@ -889,6 +919,15 @@ def models(include_params: bool = False) -> dict:
     model = {"id": MODEL_ID, "object": "model", "owned_by": "breezeblue"}
     if include_params is True:
         cfg = app.state.cfg
+        runtime = getattr(app.state, "runtime", None)
+        effective_settings = None
+        if runtime is not None and hasattr(runtime, "request_sampling"):
+            backbone, depth, penalty = runtime.request_sampling(SamplingOverrides())
+            effective_settings = {
+                "sampling": {**backbone, "depth": depth, "repetition_penalty": penalty},
+                "sample_rate": runtime.sample_rate,
+                "fast_enabled": runtime.fast_enabled,
+            }
         model.update(
             parameters={
                 name: {**spec, "aliases": ALIASES.get(name, ())}
@@ -899,6 +938,8 @@ def models(include_params: bool = False) -> dict:
             capabilities={"voice_design": True, "cloning": True, "continuation": True},
             limits={"context_tokens": MAX_SEQ_LEN, "generation_frames": MAX_NEW_TOKENS,
                     "reference_audio_bytes": cfg.max_ref_audio_bytes},
+            checkpoint_digest=getattr(app.state, "checkpoint_digest", None),
+            effective_settings=effective_settings,
         )
     return {"object": "list", "data": [model]}
 
@@ -1129,6 +1170,9 @@ def _record_successful_request(
     clone: bool,
     segments: int,
     chunks: int,
+    generated_frames: int,
+    emitted_events: int,
+    first_emission_at: float | None,
     internal_timings: dict[str, float],
 ) -> None:
     values = app.state.metrics
@@ -1140,6 +1184,9 @@ def _record_successful_request(
     values["generated_audio_seconds_total"] += audio_seconds
     observe(values, "latency_ms", wall_ms)
     observe(values, "rtf", rtf)
+    observe(values, "generated_frames", generated_frames)
+    observe(values, "codec_chunks", chunks)
+    observe(values, "emitted_audio_events", emitted_events)
     if streaming and ttfa_ms is not None:
         observe(values, "ttfa_ms", ttfa_ms)
     values["last_request"] = {
@@ -1152,6 +1199,13 @@ def _record_successful_request(
         "clone": clone,
         "segments": segments,
         "chunks": chunks,
+        "generated_frames": generated_frames,
+        "codec_chunks": chunks,
+        "emitted_audio_events": emitted_events,
+        "first_emission_ms": (
+            round((first_emission_at - started) * 1000, 2)
+            if first_emission_at is not None else None
+        ),
         "wall_ms": round(wall_ms, 1),
         "ttfa_ms": round(ttfa_ms, 1) if ttfa_ms is not None else None,
         "audio_seconds": round(audio_seconds, 3),
@@ -1353,6 +1407,9 @@ async def speech(request: Request):
             async def stream_body() -> AsyncIterator[bytes]:
                 nonlocal pending_cleanup
                 chunk_count = 0
+                generated_frames = 0
+                emitted_events = 0
+                first_emission_at: float | None = None
                 pcm_bytes = 0
                 first_audio_at: float | None = None
                 internal_timings: dict[str, float] = {}
@@ -1360,7 +1417,8 @@ async def speech(request: Request):
                 sentinel = object()
                 deferred_finish = False
                 output = PcmChunks(
-                    form.get("stream_frames_per_event"), form.get("stream_chunk_policy", "grow")
+                    form.get("stream_frames_per_event"), form.get("stream_chunk_policy", "grow"),
+                    form.get("stream_initial_buffer_frames", 0),
                 )
                 remaining_frames = generation.get("max_frames")
                 segment_options = generation.copy()
@@ -1467,6 +1525,7 @@ async def speech(request: Request):
                                     break
                                 if remaining_frames is not None:
                                     remaining_frames -= chunk.codec_frames
+                                generated_frames += getattr(chunk, "codec_frames", 1)
                                 item = _pcm16(chunk.audio)
                                 if not item:
                                     continue
@@ -1476,6 +1535,9 @@ async def speech(request: Request):
                                 _collect_chunk_timings(internal_timings, chunk)
                                 chunk_count += 1
                                 for pcm in output.push(item, getattr(chunk, "codec_frames", 1)):
+                                    emitted_events += 1
+                                    if first_emission_at is None:
+                                        first_emission_at = time.perf_counter()
                                     yield sse_delta(pcm) if stream_format == "sse" else pcm
                         finally:
                             # Close on send errors as well as disconnects;
@@ -1494,9 +1556,17 @@ async def speech(request: Request):
                     if chunk_count == 0:
                         raise RuntimeError("Breeze produced an empty audio response")
                     for pcm in output.flush():
+                        emitted_events += 1
+                        if first_emission_at is None:
+                            first_emission_at = time.perf_counter()
                         yield sse_delta(pcm) if stream_format == "sse" else pcm
                     if stream_format == "sse":
-                        yield sse_done(started, first_audio_at, include_timing)
+                        yield sse_done(
+                            started, first_audio_at, include_timing,
+                            _completion_metadata(
+                                generated_frames, generation.get("max_frames")
+                            ),
+                        )
                     _record_successful_request(
                         request_id=request_id,
                         started=started,
@@ -1508,6 +1578,9 @@ async def speech(request: Request):
                         clone="ref_text" in ref_request,
                         segments=len(inputs_by_segment),
                         chunks=chunk_count,
+                        generated_frames=generated_frames,
+                        emitted_events=emitted_events,
+                        first_emission_at=first_emission_at,
                         internal_timings=internal_timings,
                     )
                 except Exception as exc:
@@ -1550,6 +1623,7 @@ async def speech(request: Request):
             )
         active_runtime = app.state.runtime
         chunks = []
+        generated_frames = 0
         first_audio_at: float | None = None
         internal_timings: dict[str, float] = {}
         remaining_frames = generation.get("max_frames")
@@ -1575,6 +1649,7 @@ async def speech(request: Request):
             ):
                 if remaining_frames is not None:
                     remaining_frames -= chunk.codec_frames
+                generated_frames += getattr(chunk, "codec_frames", 1)
                 item = _pcm16(chunk.audio)
                 if item:
                     if first_audio_at is None:
@@ -1584,8 +1659,11 @@ async def speech(request: Request):
         pcm = b"".join(chunks)
         if not pcm:
             raise RuntimeError("Breeze produced an empty audio response")
+        completion = _completion_metadata(
+            generated_frames, generation.get("max_frames")
+        )
         output, media_type, output_rate = _encode_audio_response(
-            pcm, sample_rate, response_format
+            pcm, sample_rate, response_format, completion
         )
         _record_successful_request(
             request_id=request_id,
@@ -1598,6 +1676,9 @@ async def speech(request: Request):
             clone="ref_text" in ref_request,
             segments=len(inputs_by_segment),
             chunks=len(chunks),
+            generated_frames=generated_frames,
+            emitted_events=1,
+            first_emission_at=None,
             internal_timings=internal_timings,
         )
         return Response(
@@ -1606,6 +1687,7 @@ async def speech(request: Request):
             headers={
                 **response_headers,
                 **_response_timing_headers(started, first_audio_at),
+                **_completion_headers(completion),
                 "X-Sample-Rate": str(output_rate),
                 "X-Audio-Sample-Rate": str(output_rate),
                 "X-Request-Id": request_id,
@@ -1861,8 +1943,18 @@ async def _continuation_speech(request: Request, values: dict):
                 **generation,
             )
 
+        def completion_metadata(fallback_frames: int) -> dict[str, str | int]:
+            timing = managed.runtime_state.last_timing
+            return _completion_metadata(
+                int(timing.get("generated_frames", fallback_frames)),
+                generation.get("max_frames"),
+                timing.get("finish_reason"),
+            )
+
         def record_success(
-            *, pcm_bytes: int, first_audio_at: float | None, chunks: int
+            *, pcm_bytes: int, first_audio_at: float | None, chunks: int,
+            generated_frames: int, emitted_events: int,
+            first_emission_at: float | None,
         ) -> None:
             nonlocal request_succeeded
             request_succeeded = True
@@ -1896,6 +1988,13 @@ async def _continuation_speech(request: Request, values: dict):
                 "output_audio_seconds": round(output_audio_seconds, 4),
                 "rtf": round(wall_ms / 1000.0 / audio_seconds, 4),
                 "chunks": chunks,
+                "generated_frames": generated_frames,
+                "codec_chunks": chunks,
+                "emitted_audio_events": emitted_events,
+                "first_emission_ms": (
+                    round((first_emission_at - started) * 1000.0, 2)
+                    if first_emission_at is not None else None
+                ),
                 **timing,
             }
 
@@ -1914,8 +2013,12 @@ async def _continuation_speech(request: Request, values: dict):
                     return
                 pcm_bytes = 0
                 generated_chunk_count = 0
+                generated_frames = 0
+                emitted_events = 0
+                first_emission_at: float | None = None
                 output = PcmChunks(
-                    form.get("stream_frames_per_event"), form.get("stream_chunk_policy", "grow")
+                    form.get("stream_frames_per_event"), form.get("stream_chunk_policy", "grow"),
+                    form.get("stream_initial_buffer_frames", 0),
                 )
                 first_audio_at: float | None = None
                 gap_prefix = segment_gap_pcm
@@ -1984,6 +2087,7 @@ async def _continuation_speech(request: Request, values: dict):
                             raise
                         if chunk is sentinel or cancel_event.is_set():
                             break
+                        generated_frames += getattr(chunk, "codec_frames", 1)
                         item = _pcm16(chunk.audio)
                         if not item:
                             continue
@@ -1998,6 +2102,9 @@ async def _continuation_speech(request: Request, values: dict):
                             first_audio_at = time.perf_counter()
                         pcm_bytes += len(item)
                         for pcm in output.push(item, getattr(chunk, "codec_frames", 1)):
+                            emitted_events += 1
+                            if first_emission_at is None:
+                                first_emission_at = time.perf_counter()
                             yield sse_delta(pcm) if stream_format == "sse" else pcm
                         generated_chunk_count += 1
                         if disconnected:
@@ -2009,9 +2116,15 @@ async def _continuation_speech(request: Request, values: dict):
                     if generated_chunk_count == 0:
                         raise RuntimeError("Breeze produced an empty audio response")
                     for pcm in output.flush():
+                        emitted_events += 1
+                        if first_emission_at is None:
+                            first_emission_at = time.perf_counter()
                         yield sse_delta(pcm) if stream_format == "sse" else pcm
                     if stream_format == "sse":
-                        yield sse_done(started, first_audio_at, include_timing)
+                        yield sse_done(
+                            started, first_audio_at, include_timing,
+                            completion_metadata(generated_frames),
+                        )
                     if disconnected:
                         failure_status = "cancelled"
                         return
@@ -2019,6 +2132,9 @@ async def _continuation_speech(request: Request, values: dict):
                         pcm_bytes=pcm_bytes,
                         first_audio_at=first_audio_at,
                         chunks=generated_chunk_count,
+                        generated_frames=generated_frames,
+                        emitted_events=emitted_events,
+                        first_emission_at=first_emission_at,
                     )
                 except Exception as exc:
                     if isinstance(exc, ContinuationContextError):
@@ -2067,8 +2183,10 @@ async def _continuation_speech(request: Request, values: dict):
             )
 
         generated_chunks = []
+        generated_frames = 0
         first_audio_at = None
         for chunk in runtime_chunks():
+            generated_frames += getattr(chunk, "codec_frames", 1)
             item = _pcm16(chunk.audio)
             if item:
                 if first_audio_at is None:
@@ -2078,13 +2196,17 @@ async def _continuation_speech(request: Request, values: dict):
             raise RuntimeError("Breeze produced an empty audio response")
         chunks = ([segment_gap_pcm] if segment_gap_pcm else []) + generated_chunks
         pcm = b"".join(chunks)
+        completion = completion_metadata(generated_frames)
         output, media_type, output_rate = _encode_audio_response(
-            pcm, sample_rate, response_format
+            pcm, sample_rate, response_format, completion
         )
         record_success(
             pcm_bytes=len(pcm),
             first_audio_at=first_audio_at,
             chunks=len(generated_chunks),
+            generated_frames=generated_frames,
+            emitted_events=1,
+            first_emission_at=None,
         )
         return Response(
             output,
@@ -2092,6 +2214,7 @@ async def _continuation_speech(request: Request, values: dict):
             headers={
                 **response_headers,
                 **_response_timing_headers(started, first_audio_at),
+                **_completion_headers(completion),
                 "X-Sample-Rate": str(output_rate),
                 "X-Audio-Sample-Rate": str(output_rate),
                 "X-Request-Id": request_id,

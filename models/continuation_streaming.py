@@ -81,7 +81,7 @@ class ContinuationRuntimeSession:
     last_used_at: float = field(default_factory=time.monotonic)
     last_raw_logits: torch.Tensor | None = None
     closed: bool = False
-    last_timing: dict[str, float | int | bool] = field(default_factory=dict)
+    last_timing: dict[str, float | int | bool | str] = field(default_factory=dict)
 
 
 class ContinuationStreamingRuntime:
@@ -543,6 +543,7 @@ class ContinuationStreamingRuntime:
         chunk_started = time.perf_counter()
         generation_started = chunk_started
         terminated = False
+        finish_reason = "eos"
         raw_logits = session.last_raw_logits
         terminal_taper_active = initial_eos_taper_active
         current_cfg_scale = (
@@ -593,6 +594,7 @@ class ContinuationStreamingRuntime:
             generated_steps += 1
             if max_frames is not None and decoded_frames + len(frames) >= max_frames:
                 terminated = True
+                finish_reason = "length"
                 break
             next_scale = self._continuation_cfg_scale(
                 session.cfg.guidance_scale,
@@ -684,7 +686,9 @@ class ContinuationStreamingRuntime:
         session.last_timing = {
             **base_timing,
             "acoustic_decode_ms": (time.perf_counter() - generation_started) * 1000.0,
-            "generated_frames": generated_steps,
+            "generated_frames": decoded_frames,
+            "backbone_steps": generated_steps,
+            "finish_reason": finish_reason,
             "cache_length_after": session.cache_length,
         }
         session.chunk_index += 1

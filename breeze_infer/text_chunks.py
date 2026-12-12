@@ -8,7 +8,7 @@ from typing import Any
 # Keep terminal punctuation with its sentence so each independently generated
 # segment has a natural prosodic ending.  The fallback word split handles long
 # unpunctuated input such as captions or pasted transcripts.
-_SENTENCE_BOUNDARY = re.compile(r"(?<=[.!?。！？])\s+|\n+")
+_SENTENCE_BOUNDARY = re.compile(r"(?<=[.!?。！？]) +|(?<=\n)")
 _CJK = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
 _EN_EVENT = re.compile(
     r"\((?:laugh|laughs|laughing|cough|coughs|clears\s+throat|sigh|sighs|"
@@ -33,17 +33,13 @@ def estimate_speech_frames(tokenizer: Any, text: str) -> int:
 
 def split_text_to_fit(text: str, fits: Callable[[str], bool]) -> list[str]:
     """Greedily merge natural sentences while the supplied budget permits."""
-    normalized = " ".join(text.split())
+    normalized = re.sub(r"[ \t]+", " ", text).strip()
     if not normalized:
         return []
     if fits(normalized):
         return [normalized]
 
-    sentences = [
-        part.strip()
-        for part in _SENTENCE_BOUNDARY.split(normalized)
-        if part.strip()
-    ]
+    sentences = [part.lstrip(" ") for part in _SENTENCE_BOUNDARY.split(normalized) if part.strip()]
     units: list[str] = []
     for sentence in sentences:
         units.extend(_split_unit_to_fit(sentence, fits))
@@ -51,7 +47,7 @@ def split_text_to_fit(text: str, fits: Callable[[str], bool]) -> list[str]:
     chunks: list[str] = []
     current = ""
     for unit in units:
-        candidate = f"{current} {unit}" if current else unit
+        candidate = f"{current}{'' if current.endswith(chr(10)) else ' '}{unit}" if current else unit
         if fits(candidate):
             current = candidate
         else:
@@ -66,9 +62,13 @@ def split_text_to_fit(text: str, fits: Callable[[str], bool]) -> list[str]:
 def _split_unit_to_fit(text: str, fits: Callable[[str], bool]) -> list[str]:
     if fits(text):
         return [text]
-    words = text.split()
+    trailing_newline = text.endswith("\n")
+    event = re.compile(f"({_EN_EVENT.pattern}|{_ZH_EVENT.pattern})", re.IGNORECASE)
+    words = [piece for part in event.split(text) if part for piece in (
+        [part] if event.fullmatch(part) else part.split()
+    )]
     # CJK and other unspaced input needs a character-boundary fallback.
-    pieces = words if len(words) > 1 else list(text)
+    pieces = words if len(words) > 1 or event.fullmatch(text.strip()) else list(text.strip())
     result: list[str] = []
     separator = " " if len(words) > 1 else ""
     start = 0
@@ -89,4 +89,6 @@ def _split_unit_to_fit(text: str, fits: Callable[[str], bool]) -> list[str]:
             best = start + 1
         result.append(separator.join(pieces[start:best]))
         start = best
+    if trailing_newline and result:
+        result[-1] += "\n"
     return result

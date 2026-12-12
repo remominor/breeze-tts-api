@@ -36,6 +36,8 @@ GENERATION_PARAMETERS = {
                                 "streaming_only": True},
     "stream_chunk_policy": {"type": "string", "enum": ["fixed", "grow"],
                             "default": "grow", "streaming_only": True},
+    "stream_initial_buffer_frames": {"type": "integer", "minimum": 0, "maximum": 128,
+                                     "default": 0, "streaming_only": True},
 }
 NESTED_OPTIONS = set(GENERATION_PARAMETERS) | {"guidance_scale", "seed"}
 PARAMETERS = {
@@ -199,16 +201,25 @@ def normalize_speech_fields(values: dict) -> tuple[dict, dict[str, str]]:
 
 
 class PcmChunks:
-    """Keep the first audio write immediate, and combine later codec chunks."""
+    """Optionally buffer the first write, then combine later codec chunks."""
 
-    def __init__(self, frame_limit: int | None, policy: str) -> None:
+    def __init__(self, frame_limit: int | None, policy: str,
+                 initial_buffer_frames: int = 0) -> None:
         self.frame_limit = frame_limit or 0
         self.target = min(self.frame_limit, 2) if policy == "grow" else self.frame_limit
+        self.initial_buffer_frames = initial_buffer_frames
         self._pending = bytearray()
         self._frames = 0
         self._sent_first = False
 
     def push(self, pcm: bytes, frames: int) -> tuple[bytes, ...]:
+        if not self._sent_first and self.initial_buffer_frames:
+            self._pending.extend(pcm)
+            self._frames += frames
+            if self._frames < self.initial_buffer_frames:
+                return ()
+            self._sent_first = True
+            return self.flush()
         if not self.target or not self._sent_first:
             self._sent_first = True
             return (pcm,)
@@ -257,11 +268,16 @@ def sse_delta(pcm: bytes) -> bytes:
     return sse_event({"type": "speech.audio.delta", "audio": base64.b64encode(pcm).decode()})
 
 
-def sse_done(started: float, first_audio_at: float | None, include_timing: bool) -> bytes:
+def sse_done(
+    started: float, first_audio_at: float | None, include_timing: bool,
+    completion: dict[str, str | int] | None = None,
+) -> bytes:
     # Breeze exposes no OpenAI-equivalent output token count.
     event = {"type": "speech.audio.done", "usage": {
         "input_tokens": 0, "output_tokens": 0, "total_tokens": 0,
     }}
+    if completion:
+        event.update(completion)
     if include_timing:
         event["timing"] = timing(started, first_audio_at)
     return sse_event(event) + b"data: [DONE]\n\n"

@@ -202,6 +202,28 @@ def test_voice_alias_and_native_profile_share_continuation(configured, tmp_path)
     assert app.state.continuations.session.successful_chunks == 2
 
 
+def test_capped_continuation_reports_length_and_keeps_state(configured) -> None:
+    first = asyncio.run(continuation_speech(_Request(_payload(max_tokens=1))))
+    assert first.headers["x-breeze-finish-reason"] == "length"
+    assert first.headers["x-breeze-generated-frames"] == "1"
+    second = asyncio.run(continuation_speech(_Request(_payload(
+        max_tokens=1, input="again", stream_format="sse",
+    ))))
+
+    async def consume() -> bytes:
+        return b"".join([part async for part in second.body_iterator])
+
+    body = asyncio.run(consume())
+    asyncio.run(second.background())
+    done = next(
+        json.loads(line[6:]) for line in body.splitlines()
+        if line.startswith(b"data: {") and b"speech.audio.done" in line
+    )
+    assert done["finish_reason"] == "length"
+    assert done["generated_frames"] == 1
+    assert app.state.continuations.session.successful_chunks == 2
+
+
 @pytest.mark.skipif(shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
                     reason="ffmpeg and ffprobe are required")
 @pytest.mark.parametrize(
