@@ -19,6 +19,7 @@ import breeze_infer.api as api_module
 from breeze_infer.api import app, continuation_speech, speech
 from breeze_infer.continuation import ContinuationManager
 from breeze_infer.observability import new_service_metrics
+from breeze_infer.profiles import ProfileStore
 
 
 class _Request:
@@ -180,6 +181,21 @@ def test_id_implicitly_starts_then_continues(configured) -> None:
 def test_standard_speech_endpoint_dispatches_continuation_id(configured) -> None:
     first = asyncio.run(speech(_Request(_payload())))
     second = asyncio.run(speech(_Request(_payload(input="again"))))
+
+    assert first.headers["x-continuation-chunk-index"] == "0"
+    assert second.headers["x-continuation-chunk-index"] == "1"
+    assert app.state.continuations.session.successful_chunks == 2
+
+
+def test_voice_alias_and_native_profile_share_continuation(configured, tmp_path) -> None:
+    store = ProfileStore(tmp_path)
+    store.save("sky", b"reference", "Original transcript")
+    store.save_codes("sky", torch.zeros((2, 8), dtype=torch.int16))
+    app.state.profiles = store
+    app.state.cfg.voice_aliases = (("alloy", "clone:sky"),)
+
+    first = asyncio.run(continuation_speech(_Request(_payload(voice="alloy"))))
+    second = asyncio.run(continuation_speech(_Request(_payload(voice="clone:sky", input="again"))))
 
     assert first.headers["x-continuation-chunk-index"] == "0"
     assert second.headers["x-continuation-chunk-index"] == "1"

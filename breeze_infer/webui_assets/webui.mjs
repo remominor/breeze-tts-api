@@ -5,7 +5,8 @@ export function buildSpeechPayload({ model, voice, text, instructions, guidanceS
   if (!input || !/[\p{L}\p{N}]/u.test(input)) throw new Error('Enter text containing a letter or digit.');
   if (!model) throw new Error('Select a model.');
   const mode = requestMode || 'auto';
-  const payload = { model, voice: voice || 'default', input, response_format: 'wav', stream: mode !== 'non-streaming' };
+  const streaming = mode !== 'non-streaming';
+  const payload = { model, voice: voice || 'default', input, response_format: streaming ? 'pcm' : 'wav', stream: streaming };
   if (instructions?.trim()) payload.instructions = instructions.trim();
   if (String(guidanceScale ?? '').trim()) {
     const scale = Number(guidanceScale);

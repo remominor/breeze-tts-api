@@ -1192,6 +1192,76 @@ def test_http_speech_contract_and_discovery(monkeypatch) -> None:
     assert detailed["model_aliases"] == ["gpt-4o-mini-tts"]
     assert detailed["parameters"]["response_format"]["sse_default"] == "pcm"
     assert detailed["parameters"]["instructions"]["aliases"] == ["instruction", "instruct"]
+    assert detailed["parameters"]["guidance_scale"]["instruction_default"] == 4.0
+    assert detailed["parameters"]["response_format"]["stream_default"] == "pcm"
+
+
+def test_strict_fields_and_nested_generation_options(monkeypatch) -> None:
+    _configure_fake_speech_state(monkeypatch)
+    observed = []
+
+    def synthesize(_inputs, *, sampling, **_kwargs):
+        observed.append(sampling.temperature)
+        yield SimpleNamespace(audio=np.array([0.25], dtype=np.float32), codec_frames=1)
+
+    monkeypatch.setattr(app.state.runtime, "iter_audio_chunks", synthesize)
+    client = TestClient(app)
+    base = {"input": "Hello", "response_format": "pcm"}
+    response = client.post("/v1/audio/speech", json={
+        **base, "options": {"temperature": 0.7, "extra": 1},
+        "temperature": 0.8, "extra_top": 1,
+    })
+    assert response.status_code == 200
+    assert observed == [0.8]
+    assert json.loads(response.headers["X-Breeze-Unknown-Fields"]) == [
+        "extra_top", "options.extra",
+    ]
+    strict = client.post("/v1/audio/speech", json={
+        **base, "options": {"temperature": 0.7, "extra": 1},
+        "strict_fields": True,
+    })
+    assert strict.status_code == 422
+    assert "options.extra" in strict.text
+    assert client.post("/v1/audio/speech", json={
+        **base, "options": {"max_frames": 2, "temperature": 0.6},
+    }).status_code == 200
+    assert observed[-1] == 0.6
+
+
+def test_raw_stream_defaults_to_pcm_and_rejects_wav(monkeypatch) -> None:
+    _configure_fake_speech_state(monkeypatch)
+    client = TestClient(app)
+    response = client.post("/v1/audio/speech", json={"input": "Hello", "stream": True})
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("audio/pcm")
+    rejected = client.post("/v1/audio/speech", json={
+        "input": "Hello", "stream": True, "response_format": "wav",
+    })
+    assert rejected.status_code == 422
+
+
+def test_generation_options_use_effective_runtime_defaults() -> None:
+    import breeze_infer.api as api_module
+
+    class Runtime:
+        def request_sampling(self, override):
+            return (
+                {"temperature": override.temperature or 0.6, "top_k": 7, "top_p": 0.8},
+                {"temperature": 0.7, "top_k": 9, "top_p": 0.9},
+                1.2,
+            )
+
+    omitted, omitted_identity = api_module._generation_options({}, Runtime())
+    explicit, explicit_identity = api_module._generation_options(
+        {"temperature": 0.9}, Runtime()
+    )
+    _, same_identity = api_module._generation_options(
+        {"temperature": 0.6}, Runtime()
+    )
+    assert omitted["sampling"].temperature == 0.6
+    assert explicit["sampling"].temperature == 0.9
+    assert same_identity == omitted_identity
+    assert explicit_identity != omitted_identity
 
 
 def test_inline_reference_standalone_and_base64_output(monkeypatch) -> None:

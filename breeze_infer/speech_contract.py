@@ -37,23 +37,29 @@ GENERATION_PARAMETERS = {
     "stream_chunk_policy": {"type": "string", "enum": ["fixed", "grow"],
                             "default": "grow", "streaming_only": True},
 }
+NESTED_OPTIONS = set(GENERATION_PARAMETERS) | {"guidance_scale", "seed"}
 PARAMETERS = {
     **GENERATION_PARAMETERS,
     "model": {"type": "string", "default": MODEL_ID},
     "input": {"type": "string", "required": True},
     "instructions": {"type": "string"},
     "reference_text": {"type": "string"},
-    "guidance_scale": {"type": "number", "default": 1.0},
+    "guidance_scale": {"type": "number", "default": 1.0,
+                       "instruction_default": 4.0,
+                       "description": "Defaults to 4 with a meaningful instruction, otherwise 1."},
     "voice": {"type": "string", "default": "voice-design"},
     "seed": {"type": "integer", "default": 42, "minimum": 0, "maximum": 2**32 - 1},
     "stream": {"type": "boolean", "default": False},
     "stream_format": {"type": "string", "enum": ["audio", "sse"], "default": "audio"},
     "response_format": {"type": "string", "enum": list(AUDIO_FORMATS), "default": "wav",
-                        "sse_default": "pcm", "sse_enum": ["pcm"]},
+                        "stream_default": "pcm", "sse_default": "pcm", "sse_enum": ["pcm"]},
     "continuation_id": {"type": "string", "max_length": 128},
     "ref_audio": {"type": "file", "multipart_only": True},
     "voice_ref": {"type": "object", "standalone_only": True},
     "include_timing": {"type": "boolean", "default": False},
+    "strict_fields": {"type": "boolean", "default": False},
+    "options": {"type": "object", "fields": sorted(NESTED_OPTIONS),
+                "top_level_precedence": True},
 }
 
 
@@ -82,9 +88,11 @@ async def read_speech_request(request: Request, max_ref_bytes: int) -> dict:
     return values
 
 
-def normalize_speech_fields(values: dict) -> tuple[dict, dict[str, str]]:
+def _normalize_aliases(values: dict, allowed: set[str] | None = None) -> dict:
     values = values.copy()
     for field, aliases in ALIASES.items():
+        if allowed is not None and field not in allowed:
+            continue
         for alias in aliases:
             if alias not in values:
                 continue
@@ -93,10 +101,47 @@ def normalize_speech_fields(values: dict) -> tuple[dict, dict[str, str]]:
                 raise HTTPException(422, f"Conflicting values for {field} and {alias}")
             if values.get(field) is None:
                 values[field] = value
+    return values
 
-    unknown = sorted(values.keys() - PARAMETERS.keys())
+
+def _strict_enabled(value: object) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str) and value.strip().lower() in {"true", "1", "yes", "on"}:
+        return True
+    if isinstance(value, str) and value.strip().lower() in {"false", "0", "no", "off"}:
+        return False
+    if value in (0, 1):
+        return bool(value)
+    raise HTTPException(422, "strict_fields must be a boolean")
+
+
+def normalize_speech_fields(values: dict) -> tuple[dict, dict[str, str]]:
+    values = _normalize_aliases(values)
+    nested = values.pop("options", None)
+    if isinstance(nested, str):
+        try:
+            nested = json.loads(nested)
+        except (ValueError, RecursionError) as exc:
+            raise HTTPException(422, "options must be a JSON object") from exc
+    if nested is not None and not isinstance(nested, dict):
+        raise HTTPException(422, "options must be an object")
+    nested = _normalize_aliases(nested or {}, NESTED_OPTIONS)
+    strict = _strict_enabled(values.get("strict_fields", False))
+    values["strict_fields"] = strict
+    nested_unknown = sorted(key for key in nested if key not in NESTED_OPTIONS)
+    for key in NESTED_OPTIONS:
+        if key in nested and key not in values:
+            values[key] = nested[key]
+
+    unknown = sorted(values.keys() - PARAMETERS.keys()) + [
+        f"options.{key}" for key in nested_unknown
+    ]
+    unknown.sort()
+    if unknown and strict:
+        raise HTTPException(422, f"Unknown speech fields: {', '.join(unknown)}")
     headers = {"X-Breeze-Unknown-Fields": json.dumps(unknown)} if unknown else {}
-    for field in unknown:
+    for field in values.keys() - PARAMETERS.keys():
         del values[field]
     for field, spec in PARAMETERS.items():
         value = values.get(field)

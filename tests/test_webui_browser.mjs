@@ -7,7 +7,10 @@ test('generation payload preserves Gradio request controls', () => {
   assert.deepEqual(payload, { model: 'breeze-tts-2', voice: 'voice-a', input: 'Hello there', response_format: 'pcm', stream: true, instructions: 'Speak warmly', guidance_scale: 4, seed: 42, stream_format: 'sse' });
   const completed = buildSpeechPayload({ model: 'breeze-tts-2', text: 'Hello', requestMode: 'non-streaming', streamFormat: 'sse' });
   assert.equal(completed.stream, false);
+  assert.equal(completed.response_format, 'wav');
   assert.equal(completed.stream_format, undefined);
+  const raw = buildSpeechPayload({ model: 'breeze-tts-2', text: 'Hello', requestMode: 'streaming', streamFormat: 'default' });
+  assert.equal(raw.response_format, 'pcm');
   assert.throws(() => buildSpeechPayload({ model: 'breeze-tts-2', text: '?!' }), /letter or digit/);
 });
 

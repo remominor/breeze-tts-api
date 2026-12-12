@@ -193,13 +193,13 @@ def _speech_delivery(form: dict) -> tuple[str, bool, str, bool]:
     if stream_format not in PARAMETERS["stream_format"]["enum"]:
         raise HTTPException(422, "stream_format must be audio or sse")
     stream = _parse_stream(form.get("stream", False)) or stream_format == "sse"
-    audio_format = (form.get("response_format") or ("pcm" if stream_format == "sse" else "wav")).lower()
+    audio_format = (form.get("response_format") or ("pcm" if stream else "wav")).lower()
     if audio_format not in AUDIO_FORMATS:
         raise HTTPException(422, f"Unsupported response_format: {audio_format}")
     if stream_format == "sse" and audio_format != "pcm":
         raise HTTPException(422, "SSE requires response_format=pcm")
-    if stream and audio_format not in {"wav", "pcm"}:
-        raise HTTPException(422, "Streaming supports response_format=wav or pcm")
+    if stream and audio_format != "pcm":
+        raise HTTPException(422, "Streaming requires response_format=pcm")
     if not stream and ("stream_frames_per_event" in form or "stream_chunk_policy" in form):
         raise HTTPException(422, "Chunk options require streaming")
     if "stream_chunk_policy" in form and "stream_frames_per_event" not in form:
@@ -211,15 +211,30 @@ def _speech_delivery(form: dict) -> tuple[str, bool, str, bool]:
     return stream_format, stream, audio_format, include_timing
 
 
-def _generation_options(form: dict) -> tuple[dict, tuple]:
-    overrides = {
-        key: form[key] for key, spec in SAMPLING_PARAMETERS.items()
-        if key in form and form[key] != spec["default"]
-    }
-    options = {"sampling": SamplingOverrides(**overrides)} if overrides else {}
+def _generation_options(form: dict, runtime=None) -> tuple[dict, tuple]:
+    requested = {key: form[key] for key in SAMPLING_PARAMETERS if key in form}
+    if runtime is not None and hasattr(runtime, "request_sampling"):
+        backbone, depth, penalty = runtime.request_sampling(
+            SamplingOverrides(**requested)
+        )
+        effective = {
+            **{key: backbone[key] for key in ("temperature", "top_k", "top_p")},
+            **{f"depth_{key}": depth[key] for key in ("temperature", "top_k", "top_p")},
+            "repetition_penalty": penalty,
+        }
+    else:
+        effective = {
+            key: requested.get(key, spec["default"])
+            for key, spec in SAMPLING_PARAMETERS.items()
+        }
+    has_runtime_sampling = runtime is not None and hasattr(runtime, "request_sampling")
+    options = (
+        {"sampling": SamplingOverrides(**effective)}
+        if requested or has_runtime_sampling else {}
+    )
     if "max_tokens" in form:
         options["max_frames"] = form["max_tokens"]
-    return options, tuple(overrides.items())
+    return options, tuple(sorted(effective.items()))
 
 
 def _response_timing_headers(started: float, first_audio_at: float | None) -> dict[str, str]:
@@ -1170,7 +1185,6 @@ async def speech(request: Request):
         return await _continuation_speech(request, values)
     form, response_headers = normalize_speech_fields(values)
     stream_format, stream, response_format, include_timing = _speech_delivery(form)
-    generation, _ = _generation_options(form)
     upload = form.get("ref_audio")
     inline_ref = form.get("voice_ref")
     if inline_ref is not None and hasattr(upload, "read"):
@@ -1211,6 +1225,7 @@ async def speech(request: Request):
         except Exception as exc:
             logger.exception("Breeze model load failed while serving request")
             raise HTTPException(500, f"Model load failed: {exc}") from exc
+        generation, _ = _generation_options(form, app.state.runtime)
         try:
             _cleanup_idle_continuation()
         except ContinuationBusyError as exc:
@@ -1633,7 +1648,6 @@ async def _continuation_speech(request: Request, values: dict):
     """Generate one complete text chunk on a retained Breeze causal history."""
     form, response_headers = normalize_speech_fields(values)
     stream_format, stream, response_format, include_timing = _speech_delivery(form)
-    generation, sampling_fingerprint = _generation_options(form)
     upload = form.get("ref_audio")
     if (hasattr(upload, "filename") and upload.filename) or form.get("voice_ref") is not None:
         raise HTTPException(422, "Continuation supports voice design and saved clone profiles only")
@@ -1699,6 +1713,7 @@ async def _continuation_speech(request: Request, values: dict):
         except Exception as exc:
             logger.exception("Breeze model load failed while serving continuation")
             raise HTTPException(500, f"Model load failed: {exc}") from exc
+        generation, sampling_fingerprint = _generation_options(form, app.state.runtime)
 
         continuation_id = str(form.get("continuation_id") or "").strip()
         if not continuation_id:
@@ -1718,7 +1733,7 @@ async def _continuation_speech(request: Request, values: dict):
         seed = _parse_seed(form.get("seed", 42))
         ref_request, template_name = _profile_request(
             app.state.profiles,
-            voice,
+            _mapped_voice(voice),
             ref_text=ref_text,
             instruction=instruction,
         )
