@@ -39,7 +39,9 @@ GENERATION_PARAMETERS = {
     "stream_initial_buffer_frames": {"type": "integer", "minimum": 0, "maximum": 128,
                                      "default": 0, "streaming_only": True},
 }
-NESTED_OPTIONS = set(GENERATION_PARAMETERS) | {"guidance_scale", "seed"}
+NESTED_OPTIONS = set(GENERATION_PARAMETERS) | {
+    "guidance_scale", "seed", "instructions", "reference_text",
+}
 PARAMETERS = {
     **GENERATION_PARAMETERS,
     "model": {"type": "string", "default": MODEL_ID},
@@ -271,6 +273,7 @@ def sse_delta(pcm: bytes) -> bytes:
 def sse_done(
     started: float, first_audio_at: float | None, include_timing: bool,
     completion: dict[str, str | int] | None = None,
+    first_emission_at: float | None = None,
 ) -> bytes:
     # Breeze exposes no OpenAI-equivalent output token count.
     event = {"type": "speech.audio.done", "usage": {
@@ -280,6 +283,10 @@ def sse_done(
         event.update(completion)
     if include_timing:
         event["timing"] = timing(started, first_audio_at)
+        event["timing"]["first_emission_ms"] = (
+            round((first_emission_at - started) * 1000, 2)
+            if first_emission_at is not None else None
+        )
     return sse_event(event) + b"data: [DONE]\n\n"
 
 

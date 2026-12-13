@@ -201,6 +201,7 @@ class FastBreezeStreamingRuntime:
         self._backbone_prefill_graphs: dict[int, BackbonePrefillGraphCache] = {}
         self._depth_decoder_graph: DepthDecoderGraph | None = None
         self._codec_runtime = None
+        self.last_finish_reason: str | None = None
         self._warmup_profile: FastStreamingWarmupProfile | None = None
         self._warmup_manifest: dict[str, Any] | None = None
         self._frozen_branch_batch_sizes: frozenset[int] | None = None
@@ -838,6 +839,7 @@ class FastBreezeStreamingRuntime:
         Cancellation is cooperative: an already-running CUDA operation must
         finish, but no further generation frames are scheduled.
         """
+        self.last_finish_reason = None
         cfg = select_fast_cfg(inputs)
         branch_batch_size = 2 if cfg.mode == "single_cfg" else 1
         self._ensure_graphs(branch_batch_size, cfg.guidance_scale)
@@ -932,9 +934,11 @@ class FastBreezeStreamingRuntime:
                     logger.info("Breeze generation cancelled: request_id=%s", request_id)
                     return
                 if is_backbone_eos_token(token, self.model.config):
+                    self.last_finish_reason = "eos"
                     break
 
                 if prefill_len + step_idx >= self.config.max_seq_len - 1:
+                    self.last_finish_reason = "context_limit"
                     logger.warning(
                         "Breeze generation stopped at the context limit: "
                         "request_id=%s prefill_tokens=%d generated_tokens=%d "
@@ -972,6 +976,8 @@ class FastBreezeStreamingRuntime:
                     max_frames is not None and total_frames + len(chunk_buffer) >= max_frames
                 )
                 reached_limit = reached_frame_limit or step_idx == self.config.max_new_tokens - 1
+                if reached_limit:
+                    self.last_finish_reason = "length"
                 chunk_ready = len(chunk_buffer) >= self._codec_chunk_frames
                 if chunk_ready or reached_limit:
                     if chunk_buffer:
@@ -1045,6 +1051,7 @@ class FastBreezeStreamingRuntime:
                 ).view(1)
 
                 if is_backbone_eos_token(token, self.model.config):
+                    self.last_finish_reason = "eos"
                     break
 
             if chunk_buffer:

@@ -55,3 +55,9 @@ def test_multiword_vocal_tag_is_atomic() -> None:
         "Hello (clears throat) world again.", lambda value: len(value) <= 15
     )
     assert chunks == ["Hello", "(clears throat)", "world again."]
+
+
+def test_trailing_newline_is_counted_in_fit_budget() -> None:
+    chunks = split_text_to_fit("abc def\nx", lambda value: len(value) <= 7)
+    assert all(len(chunk) <= 7 for chunk in chunks)
+    assert "\n" in "".join(chunks)

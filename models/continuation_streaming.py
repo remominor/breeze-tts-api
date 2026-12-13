@@ -558,7 +558,9 @@ class ContinuationStreamingRuntime:
                 terminated = True
                 break
             if session.cache_length + local_step >= self.runtime.config.max_seq_len - 1:
-                raise ContinuationContextError("continuation context limit exceeded")
+                terminated = True
+                finish_reason = "context_limit"
+                break
 
             token_batch = (
                 token.repeat(2) if session.branch_batch_size == 2 else token

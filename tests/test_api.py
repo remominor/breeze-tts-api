@@ -51,6 +51,7 @@ from breeze_infer.api import (
 )
 from breeze_infer.observability import new_service_metrics
 from breeze_infer.profiles import ProfileStore
+from breeze_infer.speech_contract import normalize_speech_fields
 from infer import MAX_NEW_TOKENS as CLI_MAX_NEW_TOKENS
 from infer import MAX_SEQ_LEN as CLI_MAX_SEQ_LEN
 
@@ -1168,6 +1169,7 @@ def test_openai_sse_sends_pcm_before_requesting_next_chunk(monkeypatch) -> None:
     assert done["type"] == "speech.audio.done"
     assert set(done["usage"]) == {"input_tokens", "output_tokens", "total_tokens"}
     assert 0 <= done["timing"]["first_audio_ms"] <= done["timing"]["total_ms"]
+    assert done["timing"]["first_audio_ms"] <= done["timing"]["first_emission_ms"]
     assert lines[-1] == b"[DONE]"
 
 
@@ -1194,6 +1196,33 @@ def test_http_speech_contract_and_discovery(monkeypatch) -> None:
     assert detailed["parameters"]["instructions"]["aliases"] == ["instruction", "instruct"]
     assert detailed["parameters"]["guidance_scale"]["instruction_default"] == 4.0
     assert detailed["parameters"]["response_format"]["stream_default"] == "pcm"
+
+
+def test_model_discovery_separates_loaded_identities_and_runtime_config(monkeypatch) -> None:
+    import breeze_infer.api as api_module
+
+    _configure_fake_speech_state(monkeypatch)
+    app.state.cfg.hybrid_scale_mode = "bf16_compat"
+    app.state.runtime.config = SimpleNamespace(
+        max_new_tokens=1500, max_seq_len=2048, stage_fast=lambda stage: stage == "codec"
+    )
+    app.state.runtime.codec_chunk_frames = 1
+    app.state.runtime.request_sampling = lambda _override: (
+        {"temperature": 0.9, "top_k": 50, "top_p": 1.0},
+        {"temperature": 0.9, "top_k": 50, "top_p": 1.0}, 1.1,
+    )
+    app.state.model_identity = {
+        "checkpoint_digest": "sha256:weights",
+        "model_config_digest": "sha256:config",
+        "codec_digest": "sha256:codec",
+    }
+    model = api_module.models(include_params=True)["data"][0]
+    assert model["checkpoint_digest"] == "sha256:weights"
+    assert model["model_config_digest"] == "sha256:config"
+    assert model["codec_digest"] == "sha256:codec"
+    assert model["runtime_config"]["hybrid_scale_mode"] == "bf16_compat"
+    assert model["runtime_config"]["fast_stages"]["codec"] is True
+    assert model["effective_settings"]["sampling"]["repetition_penalty"] == 1.1
 
 
 def test_strict_fields_and_nested_generation_options(monkeypatch) -> None:
@@ -1226,6 +1255,49 @@ def test_strict_fields_and_nested_generation_options(monkeypatch) -> None:
         **base, "options": {"max_frames": 2, "temperature": 0.6},
     }).status_code == 200
     assert observed[-1] == 0.6
+
+
+def test_nested_voice_instructions_and_reference_text_follow_precedence() -> None:
+    fields, warnings = normalize_speech_fields({
+        "input": "Welcome", "strict_fields": True,
+        "options": {"instruct": "Calm voice", "ref_text": "Example"},
+    })
+    assert fields["instructions"] == "Calm voice"
+    assert fields["reference_text"] == "Example"
+    assert warnings == {}
+    fields, _ = normalize_speech_fields({
+        "input": "Welcome", "instructions": "Top-level",
+        "options": {"instruct": "Nested"},
+    })
+    assert fields["instructions"] == "Top-level"
+
+
+def test_completion_headers_are_exposed_to_browser_clients(monkeypatch) -> None:
+    _configure_fake_speech_state(monkeypatch)
+    response = TestClient(app).post(
+        "/v1/audio/speech", json={"input": "Hello", "max_tokens": 1},
+        headers={"Origin": "http://localhost:7860"},
+    )
+    exposed = response.headers["Access-Control-Expose-Headers"]
+    assert "X-Breeze-Finish-Reason" in exposed
+    assert "X-Breeze-Generated-Frames" in exposed
+
+
+@pytest.mark.parametrize("reason", ["length", "context_limit"])
+def test_runtime_termination_reason_reaches_completed_and_sse(monkeypatch, reason) -> None:
+    _configure_fake_speech_state(monkeypatch)
+
+    def synthesize(_inputs, **_kwargs):
+        app.state.runtime.last_finish_reason = reason
+        yield SimpleNamespace(audio=np.array([0.25], dtype=np.float32), codec_frames=1)
+
+    monkeypatch.setattr(app.state.runtime, "iter_audio_chunks", synthesize)
+    client = TestClient(app)
+    payload = {"input": "Hello", "max_tokens": 10}
+    completed = client.post("/v1/audio/speech", json={**payload, "response_format": "b64_json"})
+    assert completed.json()["finish_reason"] == reason
+    sse = client.post("/v1/audio/speech", json={**payload, "stream_format": "sse"})
+    assert f'"finish_reason":"{reason}"' in sse.text
 
 
 def test_raw_stream_defaults_to_pcm_and_rejects_wav(monkeypatch) -> None:
@@ -1392,6 +1464,7 @@ def test_initial_buffer_only_delays_first_audio_event(monkeypatch) -> None:
     client = TestClient(app)
     response = client.post("/v1/audio/speech", json={
         "input": "Hello", "stream_format": "sse", "stream_initial_buffer_frames": 3,
+        "include_timing": True,
     })
     events = [json.loads(line[6:]) for line in response.text.splitlines()
               if line.startswith("data: {")]
@@ -1401,3 +1474,5 @@ def test_initial_buffer_only_delays_first_audio_event(monkeypatch) -> None:
     assert app.state.metrics["last_request"]["generated_frames"] == 5
     assert app.state.metrics["last_request"]["codec_chunks"] == 5
     assert app.state.metrics["last_request"]["emitted_audio_events"] == 3
+    done = events[-1]
+    assert done["timing"]["first_audio_ms"] <= done["timing"]["first_emission_ms"]

@@ -236,10 +236,13 @@ report OpenAI-equivalent token usage and returns zero in those fields.
 Add `include_timing: true` to include Breeze timing in the successful SSE
 completion event. The `first_audio_ms` and `total_ms` values measure time on
 the server. Completed audio responses expose timing in `Server-Timing`.
-The SSE completion event always includes `finish_reason` (`eos` or `length`)
+The SSE completion event always includes `finish_reason` (`eos`, `length`, or
+`context_limit`)
 and `generated_frames`. Completed binary audio includes the same values in
 `X-Breeze-Finish-Reason` and `X-Breeze-Generated-Frames`; `b64_json` includes
 them as JSON fields. Raw PCM streams carry audio bytes only.
+With `include_timing: true`, SSE includes both `first_audio_ms` (first generated
+audio) and `first_emission_ms` (first audio event sent after optional buffering).
 
 #### Request options and Base64 audio
 
@@ -255,8 +258,11 @@ as a JSON array in the `X-Breeze-Unknown-Fields` response header.
 Set `strict_fields: true` in the request body to reject unknown top-level or
 nested fields with HTTP 422. Generation settings may be grouped under
 `options`; a top-level value takes precedence over the same nested value.
-The discovery response also reports the loaded checkpoint's SHA-256 digest
-and effective runtime settings when a model is loaded.
+Nested `instruct`/`instruction` and `ref_text` aliases are accepted.
+The discovery response reports separate SHA-256 digests for selected model
+weights, model configuration, and audio tokenizer contents, plus effective
+runtime settings when a model is loaded. `/metrics` reports how long identity
+hashing added to model load.
 
 For a complete response, `response_format` accepts `wav` (default), `pcm`,
 `mp3`, `opus`, `aac`, and `b64_json`. The JSON result has an `audio` field

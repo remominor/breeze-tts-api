@@ -295,3 +295,34 @@ def test_frame_cap_commits_retained_cache_and_allows_another_append(monkeypatch)
     assert state.generated_frames == 5
     assert state.chunk_index == 2
     assert all(param["temperature"] == 0.6 and param["top_k"] == 7 for param in params)
+
+
+def test_context_exhaustion_reports_completion_after_generated_audio(monkeypatch):
+    runtime = _Runtime()
+    runtime.config.max_new_tokens = 8
+    runtime.config.max_seq_len = 7
+    runtime.config.repetition_penalty = 1.1
+    runtime.model.config.vocab_size = 8
+    runtime.model.config.codebook_pad_token_id = 99
+    runtime.model.generation_config = object()
+    runtime.model.depth_decoder = SimpleNamespace(generation_config=object())
+    runtime._sampling_params = lambda _config: {"temperature": 0.9, "top_k": 50, "top_p": 1.0}
+    runtime._depth_decoder_graph = SimpleNamespace(run=lambda *_args, **_kwargs: torch.tensor([[2]]))
+    runtime._reserved_codec_token_ids = ()
+    runtime.codec_chunk_frames = 2
+    graph = _Graph()
+    graph.run = lambda *_args, **_kwargs: (torch.ones(2, 1, 4), torch.zeros(1, 9))
+    continuation = ContinuationStreamingRuntime(runtime)
+    state = _session(graph)
+    monkeypatch.setattr(continuation_module, "sample_logits", lambda *_args, **_kwargs: torch.tensor(1))
+    monkeypatch.setattr(continuation, "_decode_frames", lambda _state, frames, **_kwargs: len(frames))
+    monkeypatch.setattr(continuation, "_capture_rng", lambda _state: None)
+
+    decoded = list(continuation._generate(
+        state, torch.ones(2, 1, 4), torch.zeros(1, 9),
+        cancel_event=None, base_timing={},
+    ))
+    assert decoded == [2]
+    assert state.last_timing["finish_reason"] == "context_limit"
+    assert state.last_timing["generated_frames"] == 2
+    assert state.cache_length == 6

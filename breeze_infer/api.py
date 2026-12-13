@@ -32,7 +32,11 @@ from starlette.background import BackgroundTask
 from starlette.types import Receive, Scope, Send
 
 from breeze_infer.audio import encode_prompt_audio
-from breeze_infer.checkpoint_identity import checkpoint_digest
+from breeze_infer.checkpoint_identity import (
+    checkpoint_digest,
+    codec_digest,
+    model_config_digest,
+)
 from breeze_infer.continuation import (
     ContinuationBusyError,
     ContinuationFingerprint,
@@ -255,6 +259,11 @@ def _completion_metadata(
         "length" if max_frames is not None and generated_frames >= max_frames else "eos"
     )
     return {"finish_reason": reason, "generated_frames": generated_frames}
+
+
+def _merge_finish_reason(previous: str | None, current: str | None) -> str | None:
+    priority = {None: 0, "eos": 1, "length": 2, "context_limit": 3}
+    return current if priority.get(current, 0) > priority.get(previous, 0) else previous
 
 
 def _completion_headers(completion: dict[str, str | int]) -> dict[str, str]:
@@ -480,7 +489,13 @@ def _load_app(app: FastAPI, settings: ApiSettings) -> None:
             ttl_seconds=settings.continuation_ttl_seconds,
             mismatch_policy=settings.continuation_mismatch_policy,
         )
-        identity = checkpoint_digest(settings.model, settings.weights)
+        identity_started = time.perf_counter()
+        identity = {
+            "checkpoint_digest": checkpoint_digest(settings.model, settings.weights),
+            "model_config_digest": model_config_digest(settings.model),
+            "codec_digest": codec_digest(settings.model),
+        }
+        identity_ms = (time.perf_counter() - identity_started) * 1000
     except Exception as exc:  # noqa: BLE001 - cleanup must cover all load failures
         # A failed warmup's traceback contains graph/runtime ``self`` values.
         # Let this handler finish before cache cleanup so its exception frame
@@ -503,7 +518,8 @@ def _load_app(app: FastAPI, settings: ApiSettings) -> None:
         app.state.runtime,
         app.state.continuations,
     ) = tokenizer, model, audio_tokenizer, runtime, continuations
-    app.state.checkpoint_digest = identity
+    app.state.model_identity = identity
+    app.state.model_identity_ms = identity_ms
 
 
 def _model_is_loaded(app: FastAPI) -> bool:
@@ -630,7 +646,8 @@ def _unload_app(app: FastAPI) -> bool:
     app.state.model = None
     app.state.audio_tokenizer = None
     app.state.continuations = None
-    app.state.checkpoint_digest = None
+    app.state.model_identity = None
+    app.state.model_identity_ms = None
     app.state.model_load_error = None
     # ``manager`` owns a continuation runtime, which owns the model. Drop the
     # local reference before collecting; clearing app.state alone is not enough.
@@ -679,7 +696,8 @@ async def _lifespan(app: FastAPI):
     app.state.model = None
     app.state.audio_tokenizer = None
     app.state.continuations = None
-    app.state.checkpoint_digest = None
+    app.state.model_identity = None
+    app.state.model_identity_ms = None
     app.state.model_load_error = None
     app.state.start_time = time.monotonic()
     start_unloaded = os.environ.pop(_START_UNLOADED_ENV, None) == "1"
@@ -742,7 +760,8 @@ async def cors_middleware(request: Request, call_next):
         response.headers["Access-Control-Expose-Headers"] = (
             "X-Sample-Rate, X-Audio-Sample-Rate, X-Request-Id, X-Sample-Format, "
             "X-Continuation-Id, X-Continuation-Chunk-Index, "
-            "X-Continuation-Restarted, X-Continuation-Gap-Ms, X-Breeze-Unknown-Fields, Server-Timing"
+            "X-Continuation-Restarted, X-Continuation-Gap-Ms, X-Breeze-Unknown-Fields, "
+            "X-Breeze-Finish-Reason, X-Breeze-Generated-Frames, Server-Timing"
         )
         response.headers["Vary"] = "Origin"
     return response
@@ -876,6 +895,7 @@ def metrics() -> dict:
             "fast_enabled": any(fast_stages.values()),
             "fast_stages": fast_stages,
             "warmup_profile": FAST_CONFIG.name if any(fast_stages.values()) else None,
+            "identity_ms": getattr(app.state, "model_identity_ms", None),
         },
         "model_lifecycle": {
             "load_attempts": values["model_load_attempts"],
@@ -923,11 +943,25 @@ def models(include_params: bool = False) -> dict:
         effective_settings = None
         if runtime is not None and hasattr(runtime, "request_sampling"):
             backbone, depth, penalty = runtime.request_sampling(SamplingOverrides())
+            runtime_config = {
+                "hybrid_scale_mode": cfg.hybrid_scale_mode,
+                "max_new_tokens": runtime.config.max_new_tokens,
+                "max_seq_len": runtime.config.max_seq_len,
+                "codec_chunk_frames": runtime.codec_chunk_frames,
+                "fast_stages": {
+                    stage: runtime.config.stage_fast(stage)
+                    for stage in ("text_encoder", "backbone_prefill", "backbone_decode",
+                                  "depth_decoder", "codec")
+                },
+            }
             effective_settings = {
                 "sampling": {**backbone, "depth": depth, "repetition_penalty": penalty},
                 "sample_rate": runtime.sample_rate,
                 "fast_enabled": runtime.fast_enabled,
             }
+        else:
+            runtime_config = None
+        identity = getattr(app.state, "model_identity", None) or {}
         model.update(
             parameters={
                 name: {**spec, "aliases": ALIASES.get(name, ())}
@@ -938,7 +972,10 @@ def models(include_params: bool = False) -> dict:
             capabilities={"voice_design": True, "cloning": True, "continuation": True},
             limits={"context_tokens": MAX_SEQ_LEN, "generation_frames": MAX_NEW_TOKENS,
                     "reference_audio_bytes": cfg.max_ref_audio_bytes},
-            checkpoint_digest=getattr(app.state, "checkpoint_digest", None),
+            checkpoint_digest=identity.get("checkpoint_digest"),
+            model_config_digest=identity.get("model_config_digest"),
+            codec_digest=identity.get("codec_digest"),
+            runtime_config=runtime_config,
             effective_settings=effective_settings,
         )
     return {"object": "list", "data": [model]}
@@ -1408,6 +1445,7 @@ async def speech(request: Request):
                 nonlocal pending_cleanup
                 chunk_count = 0
                 generated_frames = 0
+                finish_reason: str | None = None
                 emitted_events = 0
                 first_emission_at: float | None = None
                 pcm_bytes = 0
@@ -1550,6 +1588,9 @@ async def speech(request: Request):
                                     logger.exception(
                                         "Breeze streaming iterator cleanup failed"
                                     )
+                        finish_reason = _merge_finish_reason(
+                            finish_reason, getattr(active_runtime, "last_finish_reason", None)
+                        )
                         if cancel_event.is_set():
                             app.state.metrics["streaming_cancelled"] += 1
                             return
@@ -1564,8 +1605,9 @@ async def speech(request: Request):
                         yield sse_done(
                             started, first_audio_at, include_timing,
                             _completion_metadata(
-                                generated_frames, generation.get("max_frames")
+                                generated_frames, generation.get("max_frames"), finish_reason
                             ),
+                            first_emission_at,
                         )
                     _record_successful_request(
                         request_id=request_id,
@@ -1624,6 +1666,7 @@ async def speech(request: Request):
         active_runtime = app.state.runtime
         chunks = []
         generated_frames = 0
+        finish_reason: str | None = None
         first_audio_at: float | None = None
         internal_timings: dict[str, float] = {}
         remaining_frames = generation.get("max_frames")
@@ -1656,11 +1699,14 @@ async def speech(request: Request):
                         first_audio_at = time.perf_counter()
                     _collect_chunk_timings(internal_timings, chunk)
                     chunks.append(item)
+            finish_reason = _merge_finish_reason(
+                finish_reason, getattr(active_runtime, "last_finish_reason", None)
+            )
         pcm = b"".join(chunks)
         if not pcm:
             raise RuntimeError("Breeze produced an empty audio response")
         completion = _completion_metadata(
-            generated_frames, generation.get("max_frames")
+            generated_frames, generation.get("max_frames"), finish_reason
         )
         output, media_type, output_rate = _encode_audio_response(
             pcm, sample_rate, response_format, completion
@@ -2124,6 +2170,7 @@ async def _continuation_speech(request: Request, values: dict):
                         yield sse_done(
                             started, first_audio_at, include_timing,
                             completion_metadata(generated_frames),
+                            first_emission_at,
                         )
                     if disconnected:
                         failure_status = "cancelled"

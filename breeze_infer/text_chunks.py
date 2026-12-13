@@ -78,6 +78,8 @@ def _split_unit_to_fit(text: str, fits: Callable[[str], bool]) -> list[str]:
         while low <= high:
             middle = (low + high) // 2
             candidate = separator.join(pieces[start:middle])
+            if trailing_newline and middle == len(pieces):
+                candidate += "\n"
             if fits(candidate):
                 best = middle
                 low = middle + 1
